@@ -8,3 +8,7 @@ repository.workspace = true
 description = "Core zero-dependency Rust library for health insurance selection, moral hazard, bunching, and ACA risk-adjustment simulation"
 
 [dependencies]
+
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
