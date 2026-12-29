@@ -6,18 +6,48 @@
 //! and estimation reports without external crates.
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fmt;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::error::{EinavselError, Result};
 
-/// Parsed tabular CSV dataset with named columns.
-#[derive(Debug, Clone)]
+/// Parsed tabular CSV dataset with named columns stored in a flat contiguous byte arena.
+///
+/// Unquoted rows reference byte spans inside the backing buffer directly (zero per-cell heap
+/// allocations); quoted/escaped cells are appended to the arena verbatim per RFC-4180.
 pub struct CsvTable {
     headers: Vec<String>,
     header_index: HashMap<String, usize>,
-    rows: Vec<Vec<String>>,
+    arena: String,
+    spans: Vec<(usize, usize)>,
+    row_starts: Vec<usize>,
+    materialized_rows: OnceLock<Vec<Vec<String>>>,
+}
+
+impl fmt::Debug for CsvTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CsvTable")
+            .field("headers", &self.headers)
+            .field("num_rows", &self.num_rows())
+            .field("num_cols", &self.num_cols())
+            .finish()
+    }
+}
+
+impl Clone for CsvTable {
+    fn clone(&self) -> Self {
+        Self {
+            headers: self.headers.clone(),
+            header_index: self.header_index.clone(),
+            arena: self.arena.clone(),
+            spans: self.spans.clone(),
+            row_starts: self.row_starts.clone(),
+            materialized_rows: OnceLock::new(),
+        }
+    }
 }
 
 /// Streaming RFC-4180 CSV reader over any [`BufRead`] source.
@@ -204,44 +234,314 @@ fn read_next_csv_record<R: BufRead>(
     }
 }
 
+struct ParsedCsvArena {
+    headers: Vec<String>,
+    header_index: HashMap<String, usize>,
+    arena: String,
+    spans: Vec<(usize, usize)>,
+    row_starts: Vec<usize>,
+}
+
+/// Append unescaped RFC-4180 spans from owned `arena` into `spans` and `row_starts`.
+///
+/// Fast-paths lines containing no `"` byte with zero per-cell heap allocations.
+fn parse_csv_into_arena(mut arena: String) -> Result<ParsedCsvArena> {
+    let raw_len = arena.len();
+
+    // Estimate row count from the first 4 KiB to minimize Vec reallocations.
+    let est_rows = {
+        let bytes = arena.as_bytes();
+        let sample_len = raw_len.min(4096);
+        let nl = bytes[..sample_len].iter().filter(|&&b| b == b'\n').count();
+        if sample_len > 0 && nl > 0 {
+            ((raw_len / sample_len) + 1) * nl
+        } else {
+            16
+        }
+    };
+
+    let mut pos = 0usize;
+    let mut line_number = 0usize;
+    let mut header_spans: Vec<(usize, usize)> = Vec::new();
+    let mut have_header = false;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut row_starts: Vec<usize> = Vec::with_capacity(est_rows + 1);
+    let mut escaped_buf = String::new();
+
+    while pos < raw_len {
+        let line_start = pos;
+        let mut nl_pos = raw_len;
+        let mut line_has_quote = false;
+        let field_start_mark = spans.len();
+        if have_header {
+            row_starts.push(field_start_mark);
+        }
+        {
+            let bytes = arena.as_bytes();
+            let mut field_start = line_start;
+            for (off, &b) in bytes[pos..raw_len].iter().enumerate() {
+                if b == b',' {
+                    if have_header {
+                        spans.push((field_start, line_start + off));
+                    } else {
+                        header_spans.push((field_start, line_start + off));
+                    }
+                    field_start = line_start + off + 1;
+                } else if b == b'\n' {
+                    nl_pos = pos + off;
+                    if !line_has_quote {
+                        let mut end = nl_pos;
+                        if end > line_start && bytes[end - 1] == b'\r' {
+                            end -= 1;
+                        }
+                        if end != line_start {
+                            if have_header {
+                                spans.push((field_start, end));
+                            } else {
+                                header_spans.push((field_start, end));
+                            }
+                        } else if have_header {
+                            row_starts.pop();
+                        }
+                    }
+                    break;
+                } else if b == b'"' {
+                    line_has_quote = true;
+                    break;
+                }
+            }
+            if nl_pos == raw_len && !line_has_quote {
+                let mut end = raw_len;
+                if end > line_start && bytes[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                if end != line_start {
+                    if have_header {
+                        spans.push((field_start, end));
+                    } else {
+                        header_spans.push((field_start, end));
+                    }
+                } else if have_header {
+                    row_starts.pop();
+                }
+            }
+        }
+        if !line_has_quote {
+            pos = if nl_pos < raw_len {
+                nl_pos + 1
+            } else {
+                raw_len
+            };
+            line_number += 1;
+            if !have_header && !header_spans.is_empty() {
+                have_header = true;
+                let num_cols_est = header_spans.len().max(1);
+                spans.reserve(est_rows.saturating_mul(num_cols_est));
+            }
+            continue;
+        }
+        // Roll back partial unquoted fields from this line before running RFC-4180 quote parser.
+        if have_header {
+            spans.truncate(field_start_mark);
+        } else {
+            header_spans.clear();
+        }
+        {
+            let bytes = arena.as_bytes();
+            for (off, &b) in bytes[pos..raw_len].iter().enumerate() {
+                if b == b'\n' {
+                    nl_pos = pos + off;
+                    break;
+                }
+            }
+        }
+        let mut line_end = nl_pos;
+        if line_end > line_start && arena.as_bytes()[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        pos = if nl_pos < raw_len {
+            nl_pos + 1
+        } else {
+            raw_len
+        };
+        line_number += 1;
+
+        // RFC-4180 quoted record parser (supports embedded commas, escaped `""`, and multi-line fields).
+        let target = if have_header {
+            &mut spans
+        } else {
+            &mut header_spans
+        };
+        let mut cur = line_start;
+        let mut cur_end = line_end;
+        let mut in_quotes = false;
+        let mut field_started_plain = true;
+        let mut plain_start = cur;
+        escaped_buf.clear();
+
+        loop {
+            while cur < cur_end {
+                let b = arena.as_bytes()[cur];
+                if in_quotes {
+                    if b == b'"' {
+                        if cur + 1 < cur_end && arena.as_bytes()[cur + 1] == b'"' {
+                            escaped_buf.push('"');
+                            cur += 2;
+                        } else {
+                            in_quotes = false;
+                            cur += 1;
+                        }
+                    } else {
+                        let ch_str = &arena[cur..cur_end];
+                        let Some(ch) = ch_str.chars().next() else {
+                            break;
+                        };
+                        escaped_buf.push(ch);
+                        cur += ch.len_utf8();
+                    }
+                } else {
+                    match b {
+                        b'"' => {
+                            if field_started_plain {
+                                escaped_buf.push_str(&arena[plain_start..cur]);
+                                field_started_plain = false;
+                            }
+                            in_quotes = true;
+                            cur += 1;
+                        }
+                        b',' => {
+                            if field_started_plain {
+                                target.push((plain_start, cur));
+                            } else {
+                                let a_start = arena.len();
+                                arena.push_str(&escaped_buf);
+                                target.push((a_start, arena.len()));
+                                escaped_buf.clear();
+                                field_started_plain = true;
+                            }
+                            cur += 1;
+                            plain_start = cur;
+                        }
+                        _ => {
+                            if !field_started_plain {
+                                let ch_str = &arena[cur..cur_end];
+                                let Some(ch) = ch_str.chars().next() else {
+                                    break;
+                                };
+                                escaped_buf.push(ch);
+                                cur += ch.len_utf8();
+                            } else {
+                                cur += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !in_quotes {
+                if field_started_plain {
+                    target.push((plain_start, cur_end));
+                } else {
+                    let a_start = arena.len();
+                    arena.push_str(&escaped_buf);
+                    target.push((a_start, arena.len()));
+                    escaped_buf.clear();
+                }
+                break;
+            }
+
+            if pos >= raw_len {
+                return Err(EinavselError::ParseError {
+                    line: line_number,
+                    field: String::from("quoted_field"),
+                    message: String::from("unterminated quoted CSV field at EOF"),
+                });
+            }
+
+            // Continue quoted field onto the next line.
+            escaped_buf.push('\n');
+            let next_start = pos;
+            let mut next_nl = raw_len;
+            for (off, &b) in arena.as_bytes()[pos..raw_len].iter().enumerate() {
+                if b == b'\n' {
+                    next_nl = pos + off;
+                    break;
+                }
+            }
+            let mut next_end = next_nl;
+            if next_end > next_start && arena.as_bytes()[next_end - 1] == b'\r' {
+                next_end -= 1;
+            }
+            pos = if next_nl < raw_len {
+                next_nl + 1
+            } else {
+                raw_len
+            };
+            line_number += 1;
+            cur = next_start;
+            cur_end = next_end;
+        }
+
+        if !have_header {
+            have_header = true;
+            let num_cols_est = header_spans.len().max(1);
+            spans.reserve(est_rows.saturating_mul(num_cols_est));
+        }
+    }
+
+    if !have_header {
+        return Err(EinavselError::insufficient_data(
+            "CsvTable::from_str_csv",
+            1,
+            0,
+        ));
+    }
+
+    row_starts.push(spans.len());
+
+    let mut headers = Vec::with_capacity(header_spans.len());
+    let mut header_index = HashMap::with_capacity(header_spans.len());
+    for (idx, &(s, e)) in header_spans.iter().enumerate() {
+        let name = arena[s..e].to_string();
+        let cleaned = name.trim().trim_start_matches('\u{feff}').to_string();
+        header_index.insert(cleaned, idx);
+        headers.push(name);
+    }
+
+    Ok(ParsedCsvArena {
+        headers,
+        header_index,
+        arena,
+        spans,
+        row_starts,
+    })
+}
+
 impl CsvTable {
     /// Parse an RFC-4180 CSV document from an in-memory string slice (UTF-8 safe).
     pub fn from_str_csv(input: &str) -> Result<Self> {
-        let mut reader = CsvStreamReader::new(std::io::Cursor::new(input.as_bytes()))?;
-        let headers = reader.headers().to_vec();
-        let mut header_index = HashMap::with_capacity(headers.len());
-        for (idx, name) in headers.iter().enumerate() {
-            let cleaned = name.trim().trim_start_matches('\u{feff}').to_string();
-            header_index.insert(cleaned, idx);
-        }
-        let mut rows = Vec::new();
-        while let Some(rec) = reader.next_record()? {
-            rows.push(rec);
-        }
+        let parsed = parse_csv_into_arena(input.to_string())?;
         Ok(Self {
-            headers,
-            header_index,
-            rows,
+            headers: parsed.headers,
+            header_index: parsed.header_index,
+            arena: parsed.arena,
+            spans: parsed.spans,
+            row_starts: parsed.row_starts,
+            materialized_rows: OnceLock::new(),
         })
     }
 
-    /// Read and parse an RFC-4180 CSV file from disk using buffered streaming I/O.
+    /// Read and parse an RFC-4180 CSV file from disk into a flat contiguous arena.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
-        let mut reader = CsvStreamReader::from_path(path)?;
-        let headers = reader.headers().to_vec();
-        let mut header_index = HashMap::with_capacity(headers.len());
-        for (idx, name) in headers.iter().enumerate() {
-            let cleaned = name.trim().trim_start_matches('\u{feff}').to_string();
-            header_index.insert(cleaned, idx);
-        }
-        let mut rows = Vec::new();
-        while let Some(rec) = reader.next_record()? {
-            rows.push(rec);
-        }
+        let content = fs::read_to_string(path)?;
+        let parsed = parse_csv_into_arena(content)?;
         Ok(Self {
-            headers,
-            header_index,
-            rows,
+            headers: parsed.headers,
+            header_index: parsed.header_index,
+            arena: parsed.arena,
+            spans: parsed.spans,
+            row_starts: parsed.row_starts,
+            materialized_rows: OnceLock::new(),
         })
     }
 
@@ -252,7 +552,7 @@ impl CsvTable {
 
     /// Number of data rows (excluding the header).
     pub fn num_rows(&self) -> usize {
-        self.rows.len()
+        self.row_starts.len().saturating_sub(1)
     }
 
     /// Number of columns declared in the header.
@@ -260,9 +560,35 @@ impl CsvTable {
         self.headers.len()
     }
 
-    /// Slice of parsed string rows.
+    /// Borrow a single zero-copy cell slice at `(row, col)`.
+    #[inline]
+    pub fn cell(&self, row: usize, col: usize) -> Option<&str> {
+        let r_start = *self.row_starts.get(row)?;
+        let r_end = *self.row_starts.get(row + 1)?;
+        let idx = r_start + col;
+        if idx >= r_end {
+            return None;
+        }
+        let &(s, e) = self.spans.get(idx)?;
+        Some(&self.arena[s..e])
+    }
+
+    /// Slice of parsed string rows (lazily materialized on first call).
     pub fn rows(&self) -> &[Vec<String>] {
-        &self.rows
+        self.materialized_rows.get_or_init(|| {
+            let n_rows = self.num_rows();
+            let mut out = Vec::with_capacity(n_rows);
+            for r in 0..n_rows {
+                let r_start = self.row_starts[r];
+                let r_end = self.row_starts[r + 1];
+                let mut row = Vec::with_capacity(r_end - r_start);
+                for &(s, e) in &self.spans[r_start..r_end] {
+                    row.push(self.arena[s..e].to_string());
+                }
+                out.push(row);
+            }
+            out
+        })
     }
 
     /// Look up the zero-based index of a column name.
@@ -277,12 +603,13 @@ impl CsvTable {
             })
     }
 
-    /// Extract a strictly numeric `f64` column, rejecting empty or non-finite cells.
+    /// Extract a strictly numeric `f64` column directly from the flat arena (zero temp strings).
     pub fn column_f64(&self, name: &str) -> Result<Vec<f64>> {
         let col = self.column_index(name)?;
-        let mut out = Vec::with_capacity(self.rows.len());
-        for (idx, row) in self.rows.iter().enumerate() {
-            let raw = row.get(col).map(String::as_str).unwrap_or("").trim();
+        let n_rows = self.num_rows();
+        let mut out = Vec::with_capacity(n_rows);
+        for idx in 0..n_rows {
+            let raw = self.cell(idx, col).unwrap_or("").trim();
             let val: f64 = raw.parse().map_err(|_| EinavselError::ParseError {
                 line: idx + 2,
                 field: name.to_string(),
@@ -299,12 +626,13 @@ impl CsvTable {
         Ok(out)
     }
 
-    /// Extract a strictly integral `i64` column.
+    /// Extract a strictly integral `i64` column directly from the flat arena.
     pub fn column_i64(&self, name: &str) -> Result<Vec<i64>> {
         let col = self.column_index(name)?;
-        let mut out = Vec::with_capacity(self.rows.len());
-        for (idx, row) in self.rows.iter().enumerate() {
-            let raw = row.get(col).map(String::as_str).unwrap_or("").trim();
+        let n_rows = self.num_rows();
+        let mut out = Vec::with_capacity(n_rows);
+        for idx in 0..n_rows {
+            let raw = self.cell(idx, col).unwrap_or("").trim();
             let val: i64 = raw.parse().map_err(|_| EinavselError::ParseError {
                 line: idx + 2,
                 field: name.to_string(),
@@ -315,12 +643,13 @@ impl CsvTable {
         Ok(out)
     }
 
-    /// Extract an optional `f64` column where blank cells map to `None`.
+    /// Extract an optional `f64` column where blank cells map to `None` (zero temp strings).
     pub fn column_optional_f64(&self, name: &str) -> Result<Vec<Option<f64>>> {
         let col = self.column_index(name)?;
-        let mut out = Vec::with_capacity(self.rows.len());
-        for (idx, row) in self.rows.iter().enumerate() {
-            let raw = row.get(col).map(String::as_str).unwrap_or("").trim();
+        let n_rows = self.num_rows();
+        let mut out = Vec::with_capacity(n_rows);
+        for idx in 0..n_rows {
+            let raw = self.cell(idx, col).unwrap_or("").trim();
             if raw.is_empty() {
                 out.push(None);
                 continue;
@@ -341,21 +670,62 @@ impl CsvTable {
         Ok(out)
     }
 
+    /// Extract finite non-negative `f64` values from `name` (optionally filtering rows where
+    /// `filter_col` equals `filter_val` ASCII-case-insensitively), avoiding per-row String allocs.
+    pub fn column_f64_nonneg_filtered(
+        &self,
+        name: &str,
+        filter_col: Option<(&str, &str)>,
+    ) -> Result<Vec<f64>> {
+        let col = self.column_index(name)?;
+        let filter_idx =
+            filter_col.and_then(|(fc, fv)| self.column_index(fc).ok().map(|i| (i, fv)));
+        let n_rows = self.num_rows();
+        let mut out = Vec::with_capacity(n_rows);
+        for idx in 0..n_rows {
+            if let Some((fi, fv)) = filter_idx {
+                if !self
+                    .cell(idx, fi)
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case(fv)
+                {
+                    continue;
+                }
+            }
+            if let Ok(v) = self.cell(idx, col).unwrap_or("").trim().parse::<f64>() {
+                if v.is_finite() && v >= 0.0 {
+                    out.push(v);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Extract a string column (trimmed).
     pub fn column_str(&self, name: &str) -> Result<Vec<String>> {
         let col = self.column_index(name)?;
-        Ok(self
-            .rows
-            .iter()
-            .map(|r| r.get(col).map(|s| s.trim().to_string()).unwrap_or_default())
-            .collect())
+        let n_rows = self.num_rows();
+        let mut out = Vec::with_capacity(n_rows);
+        for idx in 0..n_rows {
+            out.push(self.cell(idx, col).unwrap_or("").trim().to_string());
+        }
+        Ok(out)
     }
 
     /// Write a table to any [`Write`] sink in RFC-4180 CSV format.
     pub fn write_csv<W: Write>(&self, mut writer: W) -> Result<()> {
         write_csv_row(&mut writer, &self.headers)?;
-        for row in &self.rows {
-            write_csv_row(&mut writer, row)?;
+        let n_rows = self.num_rows();
+        let mut fields: Vec<&str> = Vec::with_capacity(self.num_cols());
+        for r in 0..n_rows {
+            fields.clear();
+            let r_start = self.row_starts[r];
+            let r_end = self.row_starts[r + 1];
+            for &(s, e) in &self.spans[r_start..r_end] {
+                fields.push(&self.arena[s..e]);
+            }
+            write_csv_row(&mut writer, &fields)?;
         }
         Ok(())
     }

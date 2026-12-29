@@ -10,9 +10,9 @@
 use std::thread;
 
 use crate::error::{EinavselError, Result};
-use crate::linalg::{Matrix, QrFactorization};
+use crate::linalg::{dot_unrolled4_raw, Matrix, QrFactorization};
 use crate::optim::brent_root;
-use crate::rng::Rng;
+use crate::rng::{FastUniformRange, Rng};
 use crate::stats::{
     neumaier_sum, normal_inv_cdf, normal_two_sided_p, quantile, ConfidenceInterval, Welford,
 };
@@ -421,6 +421,11 @@ struct BunchingDesign {
     /// Precomputed least-squares response & excluded sum for `AdditiveUpperShift` (invariant to counts).
     beta_add: Vec<f64>,
     kappa_add: f64,
+    /// Precomputed excluded-bin projection operator $P_{\text{ex}} = X_{\text{ex}} R^{-1} Q_{\text{in}}^\top$
+    /// (`excluded_idx.len() x included_idx.len()` row-major), L1d-resident for fast bootstrap replicates.
+    proj_excl: Vec<f64>,
+    /// Position of `kink_bin_idx` within `excluded_idx` (if inside the excluded window).
+    kink_excl_pos: Option<usize>,
 }
 
 /// Reusable flat workspace buffers for zero-allocation bunching bootstrap replicates.
@@ -610,6 +615,26 @@ fn prepare_bunching_design(bin_centers: &[f64], config: &BunchingConfig) -> Resu
     }
     let kappa_add = ka_sum + ka_comp;
 
+    // Precompute compact excluded-row projection operator P_ex = X_ex * R^{-1} * Q_in^T
+    // (row-major: n_excluded x n_included). Since R^T v = x_ex^T => v^T Q^T = x_ex R^{-1} Q^T.
+    let n_inc = included_idx.len();
+    let n_ex = excluded_idx.len();
+    let mut proj_excl = vec![0.0_f64; n_ex * n_inc];
+    let mut v_row = vec![0.0_f64; p_cols];
+    for (e_pos, &ex_idx) in excluded_idx.iter().enumerate() {
+        for r in 0..p_cols {
+            let mut sum = x_full.get(ex_idx, r)?;
+            for (k, &vk) in v_row.iter().enumerate().take(r) {
+                sum -= qr_included.r.get(k, r)? * vk;
+            }
+            v_row[r] = sum / qr_included.r.get(r, r)?;
+        }
+        qr_included
+            .q
+            .matvec_into(&v_row, &mut proj_excl[e_pos * n_inc..(e_pos + 1) * n_inc])?;
+    }
+    let kink_excl_pos = excluded_idx.iter().position(|&idx| idx == kink_bin_idx);
+
     Ok(BunchingDesign {
         x_full,
         qr_included,
@@ -621,7 +646,143 @@ fn prepare_bunching_design(bin_centers: &[f64], config: &BunchingConfig) -> Resu
         n_upper,
         beta_add,
         kappa_add,
+        proj_excl,
+        kink_excl_pos,
     })
+}
+
+/// Fast zero-allocation bootstrap bunching evaluator using the L1d-resident excluded-row
+/// projection operator $P_{\text{ex}} = X_{\text{ex}} R^{-1} Q_{\text{in}}^\top$ (skips `R`
+/// back-substitution and non-excluded counterfactual rows).
+fn fit_bunching_boot_fast(
+    counts: &[f64],
+    design: &BunchingDesign,
+    config: &BunchingConfig,
+    ws: &mut BunchingWorkspace,
+) -> Result<(f64, Option<f64>, f64)> {
+    let n_inc = design.included_idx.len();
+    let n_ex = design.excluded_idx.len();
+    for (pos, &orig_idx) in design.included_idx.iter().enumerate() {
+        ws.c_inc[pos] = counts[orig_idx];
+    }
+
+    let mut b0_sum = 0.0_f64;
+    let mut b0_comp = 0.0_f64;
+    for (e_pos, &ex_idx) in design.excluded_idx.iter().enumerate() {
+        let p_row = &design.proj_excl[e_pos * n_inc..(e_pos + 1) * n_inc];
+        let cf0_e = dot_unrolled4_raw(p_row, &ws.c_inc);
+        ws.cf_unshifted[e_pos] = cf0_e;
+        neumaier_push(&mut b0_sum, &mut b0_comp, counts[ex_idx] - cf0_e);
+    }
+    let b0 = b0_sum + b0_comp;
+
+    let mut ex_sum = 0.0_f64;
+    let mut ex_comp = 0.0_f64;
+    let mut h_sum = 0.0_f64;
+    let mut h_comp = 0.0_f64;
+    let mut kink_cf = 0.0_f64;
+
+    match config.integration_constraint {
+        IntegrationConstraint::None => {
+            for (e_pos, &ex_idx) in design.excluded_idx.iter().enumerate() {
+                let cf = ws.cf_unshifted[e_pos];
+                neumaier_push(&mut ex_sum, &mut ex_comp, counts[ex_idx] - cf);
+                neumaier_push(&mut h_sum, &mut h_comp, cf);
+                if design.kink_excl_pos == Some(e_pos) {
+                    kink_cf = cf;
+                }
+            }
+        }
+        IntegrationConstraint::MultiplicativeUpperShift => {
+            let mut sh_sum = 0.0_f64;
+            let mut sh_comp = 0.0_f64;
+            for (pos, &orig_idx) in design.included_idx.iter().enumerate() {
+                if design.is_upper_included[pos] {
+                    let c = counts[orig_idx];
+                    ws.y_high[pos] = c;
+                    neumaier_push(&mut sh_sum, &mut sh_comp, c);
+                } else {
+                    ws.y_high[pos] = 0.0;
+                }
+            }
+            let s_high = sh_sum + sh_comp;
+            if s_high <= 0.0 {
+                return Err(EinavselError::invalid_param(
+                    "bin_counts",
+                    "upper tail above excluded_upper has non-positive total count",
+                ));
+            }
+            let mut kp_sum = 0.0_f64;
+            let mut kp_comp = 0.0_f64;
+            for e_pos in 0..n_ex {
+                let p_row = &design.proj_excl[e_pos * n_inc..(e_pos + 1) * n_inc];
+                let cf_h = dot_unrolled4_raw(p_row, &ws.y_high);
+                ws.cf_high[e_pos] = cf_h;
+                neumaier_push(&mut kp_sum, &mut kp_comp, cf_h);
+            }
+            let kappa = kp_sum + kp_comp;
+            let denom = s_high + kappa;
+            if denom.abs() <= 1e-12 * s_high.max(1.0) {
+                return Err(EinavselError::ConvergenceFailure {
+                    solver: String::from("bunching::integration_constraint"),
+                    iterations: 1,
+                    residual: denom.abs(),
+                });
+            }
+            let phi = b0 / denom;
+            for (e_pos, &ex_idx) in design.excluded_idx.iter().enumerate() {
+                let cf = ws.cf_unshifted[e_pos] + phi * ws.cf_high[e_pos];
+                neumaier_push(&mut ex_sum, &mut ex_comp, counts[ex_idx] - cf);
+                neumaier_push(&mut h_sum, &mut h_comp, cf);
+                if design.kink_excl_pos == Some(e_pos) {
+                    kink_cf = cf;
+                }
+            }
+        }
+        IntegrationConstraint::AdditiveUpperShift => {
+            let (b_val, eps_ex, eps_lin, _, _, _, _, _) =
+                fit_single_bunching_ws(counts, design, config, ws, false)?;
+            return Ok((b_val, eps_ex, eps_lin));
+        }
+    }
+
+    let excess_count = ex_sum + ex_comp;
+    let counterfactual_height = match config.normalization {
+        NormalizationMode::ExcludedWindowAverage => (h_sum + h_comp) / (n_ex as f64),
+        NormalizationMode::KinkBin => {
+            if design.kink_excl_pos.is_some() {
+                kink_cf
+            } else {
+                let (b_val, eps_ex, eps_lin, _, _, _, _, _) =
+                    fit_single_bunching_ws(counts, design, config, ws, false)?;
+                return Ok((b_val, eps_ex, eps_lin));
+            }
+        }
+    };
+    if !counterfactual_height.is_finite() || counterfactual_height <= 0.0 {
+        return Err(EinavselError::numerical(
+            "bunching::fit_bunching_boot_fast",
+            "non-positive counterfactual height",
+        ));
+    }
+    let excess_mass_b = excess_count / counterfactual_height;
+    let delta_z = excess_mass_b * config.bin_width;
+    let z_star = config.kink.threshold;
+    let p1 = config.kink.price_below;
+    let p2 = config.kink.price_above;
+    let ratio = 1.0 + delta_z / z_star;
+    let is_distinct_kink = (p2 - p1).abs() > f64::EPSILON;
+    let elasticity_exact = if is_distinct_kink && ratio > 0.0 {
+        Some(ratio.ln() / (p2 / p1).ln())
+    } else {
+        None
+    };
+    let elasticity_linear = if is_distinct_kink {
+        (delta_z / z_star) / ((p2 - p1) / p1)
+    } else {
+        0.0
+    };
+    Ok((excess_mass_b, elasticity_exact, elasticity_linear))
 }
 
 /// Zero-allocation inner bunching solver returning `(excess_mass_b, elasticity_exact, elasticity_linear, elasticity_dynamic, shift_factor, mass_error, excess_count, counterfactual_height)`
@@ -708,7 +869,11 @@ fn fit_single_bunching_ws(
             for c in 0..p_cols {
                 ws.beta_star[c] = ws.beta0[c] + phi * ws.beta_high[c];
             }
-            design.x_full.matvec_into(&ws.beta_star, &mut ws.cf_final)?;
+            // Exact algebraic linearity: X * (beta0 + phi * beta_high) == cf_unshifted + phi * cf_high,
+            // eliminating a redundant O(J * p) matvec per bootstrap replicate.
+            for idx in 0..ws.cf_final.len() {
+                ws.cf_final[idx] = ws.cf_unshifted[idx] + phi * ws.cf_high[idx];
+            }
             phi
         }
         IntegrationConstraint::AdditiveUpperShift => {
@@ -992,6 +1157,7 @@ fn estimate_bunching_from_bins_inner(
         let mut draws: Vec<Option<(f64, Option<f64>, f64)>> = vec![None; b_reps];
 
         let p_cols = config.poly_degree + 1;
+        let inc_sampler = FastUniformRange::new(n_included)?;
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(n_threads);
             let design_ref = &design;
@@ -1008,10 +1174,7 @@ fn estimate_bunching_from_bins_inner(
                         match config.bootstrap_method {
                             BootstrapMethod::Residual => {
                                 for idx in 0..j {
-                                    let pick = match rng.gen_range_usize(n_included) {
-                                        Ok(p) => p,
-                                        Err(_) => return,
-                                    };
+                                    let pick = inc_sampler.sample(&mut rng);
                                     let base = if design_ref.is_excluded_mask[idx] {
                                         bin_counts[idx]
                                     } else {
@@ -1046,10 +1209,9 @@ fn estimate_bunching_from_bins_inner(
                         // Note fit_single_bunching_ws reads `counts` and writes to `ws.*` (never modifying `ws.synth`).
                         // Split borrow cleanly by destructuring or copying pointer-free via temporary take.
                         let synth_buf = std::mem::take(&mut ws.synth);
-                        let res =
-                            fit_single_bunching_ws(&synth_buf, design_ref, config, &mut ws, false);
+                        let res = fit_bunching_boot_fast(&synth_buf, design_ref, config, &mut ws);
                         ws.synth = synth_buf;
-                        if let Ok((b_val, eps_ex, eps_lin, _, _, _, _, _)) = res {
+                        if let Ok((b_val, eps_ex, eps_lin)) = res {
                             *slot = Some((b_val, eps_ex, eps_lin));
                         }
                     }
@@ -1189,15 +1351,18 @@ pub fn solve_iterative_integration_constraint(
     }
     let design = prepare_bunching_design(bin_centers, config)?;
     let j_in = design.included_idx.len();
-    let mut c_inc = Vec::with_capacity(j_in);
-    let mut s_high_terms = Vec::with_capacity(design.n_upper);
+    let p_cols = config.poly_degree + 1;
+    let mut ws = BunchingWorkspace::new(bin_centers.len(), j_in, p_cols);
+    let mut sh_s = 0.0_f64;
+    let mut sh_c = 0.0_f64;
     for (pos, &orig_idx) in design.included_idx.iter().enumerate() {
-        c_inc.push(bin_counts[orig_idx]);
+        let c = bin_counts[orig_idx];
+        ws.c_inc[pos] = c;
         if design.is_upper_included[pos] {
-            s_high_terms.push(bin_counts[orig_idx]);
+            neumaier_push(&mut sh_s, &mut sh_c, c);
         }
     }
-    let s_high = neumaier_sum(&s_high_terms);
+    let s_high = sh_s + sh_c;
     if s_high <= 0.0 {
         return Err(EinavselError::invalid_param(
             "bin_counts",
@@ -1205,35 +1370,51 @@ pub fn solve_iterative_integration_constraint(
         ));
     }
 
-    let mut beta = design.qr_included.solve_least_squares(&c_inc)?;
-    let mut cf = design.x_full.matvec(&beta)?;
-    let mut b_prev = neumaier_sum(
-        &design
-            .excluded_idx
-            .iter()
-            .map(|&idx| bin_counts[idx] - cf[idx])
-            .collect::<Vec<_>>(),
-    );
+    design.qr_included.solve_least_squares_into(
+        &ws.c_inc,
+        &mut ws.qtb,
+        &mut ws.comp,
+        &mut ws.beta0,
+    )?;
+    design.x_full.matvec_into(&ws.beta0, &mut ws.cf_final)?;
+    let mut b_prev_s = 0.0_f64;
+    let mut b_prev_c = 0.0_f64;
+    for &idx in &design.excluded_idx {
+        neumaier_push(
+            &mut b_prev_s,
+            &mut b_prev_c,
+            bin_counts[idx] - ws.cf_final[idx],
+        );
+    }
+    let mut b_prev = b_prev_s + b_prev_c;
 
-    let mut y_shifted = vec![0.0_f64; j_in];
+    // Zero-allocation fixed-point loop reusing `ws.y_high`, `ws.qtb`, `ws.comp`, `ws.beta_star`, `ws.cf_final`.
     for iter in 1..=max_iter {
         let phi = b_prev / s_high;
         for pos in 0..j_in {
-            y_shifted[pos] = if design.is_upper_included[pos] {
-                c_inc[pos] * (1.0 + phi)
+            ws.y_high[pos] = if design.is_upper_included[pos] {
+                ws.c_inc[pos] * (1.0 + phi)
             } else {
-                c_inc[pos]
+                ws.c_inc[pos]
             };
         }
-        beta = design.qr_included.solve_least_squares(&y_shifted)?;
-        cf = design.x_full.matvec(&beta)?;
-        let b_cur = neumaier_sum(
-            &design
-                .excluded_idx
-                .iter()
-                .map(|&idx| bin_counts[idx] - cf[idx])
-                .collect::<Vec<_>>(),
-        );
+        design.qr_included.solve_least_squares_into(
+            &ws.y_high,
+            &mut ws.qtb,
+            &mut ws.comp,
+            &mut ws.beta_star,
+        )?;
+        design.x_full.matvec_into(&ws.beta_star, &mut ws.cf_final)?;
+        let mut b_cur_s = 0.0_f64;
+        let mut b_cur_c = 0.0_f64;
+        for &idx in &design.excluded_idx {
+            neumaier_push(
+                &mut b_cur_s,
+                &mut b_cur_c,
+                bin_counts[idx] - ws.cf_final[idx],
+            );
+        }
+        let b_cur = b_cur_s + b_cur_c;
         if (b_cur - b_prev).abs() <= tol * b_cur.abs().max(1.0) {
             return Ok((b_cur, b_cur / s_high, iter));
         }

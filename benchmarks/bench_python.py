@@ -1183,6 +1183,7 @@ def main() -> None:
         "pandas_version": pd.__version__,
         "statsmodels_version": sm.__version__,
         "peak_rss_mb": peak_rss_mb(),
+        "scale_ms_median": float(scale_out["median_ms"]),
         "parity": parity_out,
         "scale": scale_out,
     }

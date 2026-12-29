@@ -3,7 +3,8 @@
   "numpy_version": "2.6.0",
   "pandas_version": "3.1.2",
   "statsmodels_version": "0.15.0",
-  "peak_rss_mb": 360.4921875,
+  "peak_rss_mb": 360.234375,
+  "scale_ms_median": 531.9971030112356,
   "parity": {
     "n_rows": 5000,
     "efc": {
@@ -285,9 +286,9 @@
         ]
       }
     },
-    "io_ms": 2.0759600156452507,
-    "compute_ms": 80.88733500335366,
-    "elapsed_ms": 82.96455701929517
+    "io_ms": 2.0886269921902567,
+    "compute_ms": 86.89623401733115,
+    "elapsed_ms": 88.98618299281225
   },
   "scale": {
     "n_rows": 100000,
@@ -365,27 +366,27 @@
       "bootstrap_valid_reps": 500,
       "bootstrap_failed_reps": 0
     },
-    "cold_ms": 544.2057529871818,
-    "cold_io_ms": 17.67444098368287,
-    "cold_compute_ms": 526.5299500024412,
+    "cold_ms": 669.6353750012349,
+    "cold_io_ms": 18.98356300080195,
+    "cold_compute_ms": 650.6502999982331,
     "warm_runs_ms": [
-      512.1108799939975,
-      514.1396980034187,
-      506.2044939841144
+      564.6149469830561,
+      531.9971030112356,
+      531.2143649789505
     ],
     "warm_compute_runs_ms": [
-      498.598428996047,
-      500.7625430007465,
-      492.95889798668213
+      550.8287900011055,
+      518.6252649873495,
+      517.9300809977576
     ],
-    "median_ms": 512.1108799939975,
-    "warm_compute_median_ms": 498.598428996047,
-    "min_ms": 506.2044939841144,
-    "max_ms": 514.1396980034187
+    "median_ms": 531.9971030112356,
+    "warm_compute_median_ms": 518.6252649873495,
+    "min_ms": 531.2143649789505,
+    "max_ms": 564.6149469830561
   },
   "real_aca_puf": {
     "input": "/tmp/rust-econ-fleet/real_data/aca_marketplace_puf_real.csv",
-    "elapsed_ms": 26.35862401803024,
+    "elapsed_ms": 28.23212801013142,
     "aca": {
       "n_plans": 12,
       "total_member_months": 580560.0,

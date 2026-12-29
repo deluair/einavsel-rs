@@ -368,7 +368,12 @@ fn cli_parity_and_bench_commands() {
     assert_eq!(as_str(get_obj_field(&parsed_bench, "command")), "bench");
     assert!(as_f64(get_obj_field(&parsed_bench, "cold_ms")) > 0.0);
     assert!(as_f64(get_obj_field(&parsed_bench, "median_ms")) > 0.0);
+    assert!(as_f64(get_obj_field(&parsed_bench, "scale_ms_median")) > 0.0);
     assert!(as_f64(get_obj_field(&parsed_bench, "mean_ms")) > 0.0);
+    let ts = get_obj_field(&parsed_bench, "threads_scaling");
+    assert!(as_f64(get_obj_field(ts, "threads_1_ms")) > 0.0);
+    assert!(as_f64(get_obj_field(ts, "threads_n_ms")) > 0.0);
+    assert!(as_f64(get_obj_field(ts, "threads_n")) == 2.0);
 
     let _ = fs::remove_dir_all(&dir);
 }

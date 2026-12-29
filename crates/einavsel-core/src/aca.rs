@@ -9,7 +9,7 @@ use std::thread;
 
 use crate::error::{EinavselError, Result};
 use crate::linalg::dot_unrolled4_raw;
-use crate::optim::newton_system;
+use crate::optim::newton_system_into;
 use crate::stats::neumaier_sum;
 
 #[inline]
@@ -488,8 +488,12 @@ pub fn simulate_aca_transfers(
     }
 
     let n_plans = plans.len();
-    let mm_vec: Vec<f64> = plans.iter().map(|p| p.member_months).collect();
-    let total_member_months = neumaier_sum(&mm_vec);
+    let mut mm_s = 0.0_f64;
+    let mut mm_c = 0.0_f64;
+    for p in plans {
+        neumaier_push(&mut mm_s, &mut mm_c, p.member_months);
+    }
+    let total_member_months = mm_s + mm_c;
     if total_member_months <= 0.0 {
         return Err(EinavselError::invalid_param(
             "member_months",
@@ -497,34 +501,46 @@ pub fn simulate_aca_transfers(
         ));
     }
 
-    let shares: Vec<f64> = plans
-        .iter()
-        .map(|p| p.member_months / total_member_months)
-        .collect();
-    let prem_terms: Vec<f64> = plans
-        .iter()
-        .zip(shares.iter())
-        .map(|(p, &s)| s * p.premium_pmpm)
-        .collect();
-    let state_avg_premium = neumaier_sum(&prem_terms);
+    let inv_total_mm = 1.0 / total_member_months;
+    let mut shares = Vec::with_capacity(n_plans);
+    let mut risk_raw = Vec::with_capacity(n_plans);
+    let mut rate_raw = Vec::with_capacity(n_plans);
+    let mut earned_prems = Vec::with_capacity(n_plans);
+    let mut hcrp_reimb = Vec::with_capacity(n_plans);
+
+    let (mut sap_s, mut sap_c) = (0.0_f64, 0.0_f64);
+    let (mut dr_s, mut dr_c) = (0.0_f64, 0.0_f64);
+    let (mut drt_s, mut drt_c) = (0.0_f64, 0.0_f64);
+    let (mut tep_s, mut tep_c) = (0.0_f64, 0.0_f64);
+    let (mut hcrp_s, mut hcrp_c) = (0.0_f64, 0.0_f64);
+
+    for p in plans {
+        let s = p.member_months * inv_total_mm;
+        let rr = p.plrs * p.idf * p.gcf;
+        let rrt = p.av * p.arf * p.idf * p.gcf;
+        let ep = p.member_months * p.premium_pmpm;
+        let hr = if ra_config.enable_hcrp {
+            ra_config.hcrp_coinsurance * p.hcrp_excess_claims
+        } else {
+            0.0
+        };
+        shares.push(s);
+        risk_raw.push(rr);
+        rate_raw.push(rrt);
+        earned_prems.push(ep);
+        hcrp_reimb.push(hr);
+
+        neumaier_push(&mut sap_s, &mut sap_c, s * p.premium_pmpm);
+        neumaier_push(&mut dr_s, &mut dr_c, s * rr);
+        neumaier_push(&mut drt_s, &mut drt_c, s * rrt);
+        neumaier_push(&mut tep_s, &mut tep_c, ep);
+        neumaier_push(&mut hcrp_s, &mut hcrp_c, hr);
+    }
+
+    let state_avg_premium = sap_s + sap_c;
     let adjusted_premium_base = ra_config.admin_cost_factor * state_avg_premium;
-
-    let risk_raw: Vec<f64> = plans.iter().map(|p| p.plrs * p.idf * p.gcf).collect();
-    let rate_raw: Vec<f64> = plans.iter().map(|p| p.av * p.arf * p.idf * p.gcf).collect();
-
-    let risk_weighted: Vec<f64> = risk_raw
-        .iter()
-        .zip(shares.iter())
-        .map(|(&r, &s)| s * r)
-        .collect();
-    let rate_weighted: Vec<f64> = rate_raw
-        .iter()
-        .zip(shares.iter())
-        .map(|(&r, &s)| s * r)
-        .collect();
-
-    let denom_risk = neumaier_sum(&risk_weighted);
-    let denom_rate = neumaier_sum(&rate_weighted);
+    let denom_risk = dr_s + dr_c;
+    let denom_rate = drt_s + drt_c;
     if denom_risk <= 0.0 || denom_rate <= 0.0 {
         return Err(EinavselError::invalid_param(
             "plans",
@@ -532,21 +548,8 @@ pub fn simulate_aca_transfers(
         ));
     }
 
-    // HCRP calculations.
-    let earned_prems: Vec<f64> = plans
-        .iter()
-        .map(|p| p.member_months * p.premium_pmpm)
-        .collect();
-    let total_earned_premium = neumaier_sum(&earned_prems);
-    let hcrp_reimb: Vec<f64> = if ra_config.enable_hcrp {
-        plans
-            .iter()
-            .map(|p| ra_config.hcrp_coinsurance * p.hcrp_excess_claims)
-            .collect()
-    } else {
-        vec![0.0; n_plans]
-    };
-    let total_hcrp_reimb = neumaier_sum(&hcrp_reimb);
+    let total_earned_premium = tep_s + tep_c;
+    let total_hcrp_reimb = hcrp_s + hcrp_c;
     let hcrp_charge_rate = if ra_config.enable_hcrp && total_earned_premium > 0.0 {
         total_hcrp_reimb / total_earned_premium
     } else {
@@ -617,14 +620,17 @@ pub fn simulate_aca_transfers(
     let ra_zero_sum_residual = neumaier_sum(&ra_totals);
     let hcrp_zero_sum_residual = neumaier_sum(&hcrp_totals);
 
-    let rc_in_terms: Vec<f64> = rc_stat_vec
-        .iter()
-        .filter(|&&v| v < 0.0)
-        .map(|&v| -v)
-        .collect();
-    let rc_out_terms: Vec<f64> = rc_stat_vec.iter().filter(|&&v| v > 0.0).copied().collect();
-    let rc_total_collections = neumaier_sum(&rc_in_terms);
-    let rc_total_statutory_payouts = neumaier_sum(&rc_out_terms);
+    let (mut rc_in_s, mut rc_in_c) = (0.0_f64, 0.0_f64);
+    let (mut rc_out_s, mut rc_out_c) = (0.0_f64, 0.0_f64);
+    for &v in &rc_stat_vec {
+        if v < 0.0 {
+            neumaier_push(&mut rc_in_s, &mut rc_in_c, -v);
+        } else if v > 0.0 {
+            neumaier_push(&mut rc_out_s, &mut rc_out_c, v);
+        }
+    }
+    let rc_total_collections = rc_in_s + rc_in_c;
+    let rc_total_statutory_payouts = rc_out_s + rc_out_c;
 
     let rc_proration_factor = match rc_config.budget_mode {
         RiskCorridorBudgetMode::Unconstrained => 1.0,
@@ -638,7 +644,7 @@ pub fn simulate_aca_transfers(
         }
     };
 
-    let mut rc_realized_vec = Vec::with_capacity(n_plans);
+    let (mut rc_net_s, mut rc_net_c) = (0.0_f64, 0.0_f64);
     let mut plan_transfers = Vec::with_capacity(n_plans);
     for i in 0..n_plans {
         let rc_realized = if rc_stat_vec[i] > 0.0 {
@@ -646,7 +652,7 @@ pub fn simulate_aca_transfers(
         } else {
             rc_stat_vec[i]
         };
-        rc_realized_vec.push(rc_realized);
+        neumaier_push(&mut rc_net_s, &mut rc_net_c, rc_realized);
 
         let margin_pre = earned_prems[i] * (1.0 - plans[i].admin_ratio) - plans[i].allowable_claims;
         let margin_post = margin_pre + ra_totals[i] + hcrp_totals[i] + rc_realized;
@@ -668,7 +674,7 @@ pub fn simulate_aca_transfers(
         });
     }
 
-    let rc_net_fiscal_outlay = neumaier_sum(&rc_realized_vec);
+    let rc_net_fiscal_outlay = rc_net_s + rc_net_c;
 
     Ok(AcaTransferSummary {
         total_member_months,
@@ -1017,6 +1023,42 @@ struct PrecomputedEnrolleeData {
     plan_av: Vec<f64>,
 }
 
+/// Per-thread preallocated accumulator chunk for zero-allocation parallel equilibrium steps.
+struct EquilibriumChunkAccum {
+    mm: Vec<f64>,
+    risk_mm: Vec<f64>,
+    arf_mm: Vec<f64>,
+    claims: Vec<f64>,
+    hcrp_ex: Vec<f64>,
+    u_buf: Vec<f64>,
+    p_buf: Vec<f64>,
+    cs: f64,
+}
+
+impl EquilibriumChunkAccum {
+    fn new(n_plans: usize) -> Self {
+        Self {
+            mm: vec![0.0_f64; n_plans],
+            risk_mm: vec![0.0_f64; n_plans],
+            arf_mm: vec![0.0_f64; n_plans],
+            claims: vec![0.0_f64; n_plans],
+            hcrp_ex: vec![0.0_f64; n_plans],
+            u_buf: vec![0.0_f64; n_plans],
+            p_buf: vec![0.0_f64; n_plans],
+            cs: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.mm.fill(0.0);
+        self.risk_mm.fill(0.0);
+        self.arf_mm.fill(0.0);
+        self.claims.fill(0.0);
+        self.hcrp_ex.fill(0.0);
+        self.cs = 0.0;
+    }
+}
+
 /// Reusable flat workspace buffers for zero-allocation multi-plan equilibrium steps.
 struct EquilibriumStepWorkspace {
     mm: Vec<f64>,
@@ -1030,11 +1072,19 @@ struct EquilibriumStepWorkspace {
     transfer_pmpm: Vec<f64>,
     target_premiums: Vec<f64>,
     hcrp_reimb: Vec<f64>,
+    partials: Vec<EquilibriumChunkAccum>,
     mean_cs: f64,
 }
 
 impl EquilibriumStepWorkspace {
-    fn new(n_plans: usize) -> Self {
+    fn new(n_plans: usize, max_threads: usize) -> Self {
+        let partials = if max_threads > 1 {
+            (0..max_threads)
+                .map(|_| EquilibriumChunkAccum::new(n_plans))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             mm: vec![0.0_f64; n_plans],
             risk_mm: vec![0.0_f64; n_plans],
@@ -1047,6 +1097,7 @@ impl EquilibriumStepWorkspace {
             transfer_pmpm: vec![0.0_f64; n_plans],
             target_premiums: vec![0.0_f64; n_plans],
             hcrp_reimb: vec![0.0_f64; n_plans],
+            partials,
             mean_cs: 0.0,
         }
     }
@@ -1092,34 +1143,21 @@ fn eval_equilibrium_step_ws(
     if step_threads > 1 && n_enr >= 4096 {
         let n_t = step_threads.min(n_enr / 1024).max(1);
         let chunk_size = n_enr.div_ceil(n_t);
-        struct ChunkAccum {
-            mm: Vec<f64>,
-            risk_mm: Vec<f64>,
-            arf_mm: Vec<f64>,
-            claims: Vec<f64>,
-            hcrp_ex: Vec<f64>,
-            cs: f64,
+        if ws.partials.len() < n_t {
+            ws.partials
+                .resize_with(n_t, || EquilibriumChunkAccum::new(n_plans));
         }
-        let mut partials: Vec<ChunkAccum> = (0..n_t)
-            .map(|_| ChunkAccum {
-                mm: vec![0.0; n_plans],
-                risk_mm: vec![0.0; n_plans],
-                arf_mm: vec![0.0; n_plans],
-                claims: vec![0.0; n_plans],
-                hcrp_ex: vec![0.0; n_plans],
-                cs: 0.0,
-            })
-            .collect();
+        for part in &mut ws.partials[..n_t] {
+            part.reset();
+        }
 
         let hcrp_att = ra_config.hcrp_attachment_point;
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(n_t);
-            for (t_idx, part) in partials.iter_mut().enumerate() {
+            for (t_idx, part) in ws.partials[..n_t].iter_mut().enumerate() {
                 let start = t_idx * chunk_size;
                 let end = (start + chunk_size).min(n_enr);
                 handles.push(scope.spawn(move || {
-                    let mut u_buf = vec![0.0_f64; n_plans];
-                    let mut p_buf = vec![0.0_f64; n_plans];
                     let mut loc_cs_s = 0.0_f64;
                     let mut loc_cs_c = 0.0_f64;
                     for idx in start..end {
@@ -1134,15 +1172,15 @@ fn eval_equilibrium_step_ws(
                         for i in 0..n_plans {
                             let u = alpha_p
                                 * (tot_spend_pmpm * pre.plan_av_idf[i] - premiums[i] * age_rel);
-                            u_buf[i] = u;
+                            part.u_buf[i] = u;
                             if u > max_u {
                                 max_u = u;
                             }
                         }
                         let mut exp_sum = 0.0_f64;
                         for i in 0..n_plans {
-                            let e = (u_buf[i] - max_u).exp();
-                            p_buf[i] = e;
+                            let e = (part.u_buf[i] - max_u).exp();
+                            part.p_buf[i] = e;
                             exp_sum += e;
                         }
                         let lse = max_u + exp_sum.ln();
@@ -1150,7 +1188,7 @@ fn eval_equilibrium_step_ws(
                         let inv_exp_sum = 1.0 / exp_sum;
 
                         for i in 0..n_plans {
-                            let prob = p_buf[i] * inv_exp_sum;
+                            let prob = part.p_buf[i] * inv_exp_sum;
                             let w_mm = prob * mm_n;
                             let plan_claim = tot_spend * pre.plan_av_idf[i];
                             let plrs_ni = r_base * pre.plan_av[i];
@@ -1171,7 +1209,7 @@ fn eval_equilibrium_step_ws(
             }
         });
 
-        for part in &partials {
+        for part in &ws.partials[..n_t] {
             neumaier_push(&mut cs_sum, &mut cs_comp, part.cs);
             for i in 0..n_plans {
                 ws.mm[i] += part.mm[i];
@@ -1338,7 +1376,7 @@ fn solve_single_equilibrium(
 ) -> Result<SingleEquilibriumOutput> {
     let n_plans = templates.len();
     let mut p: Vec<f64> = templates.iter().map(|t| t.premium_pmpm).collect();
-    let mut ws = EquilibriumStepWorkspace::new(n_plans);
+    let mut ws = EquilibriumStepWorkspace::new(n_plans, step_threads);
     let mut iters = 0usize;
     let eta = eq_config.damping;
 
@@ -1384,26 +1422,30 @@ fn solve_single_equilibrium(
         }
     }
 
-    // Polish with damped Newton-Raphson if fixed-point converged slowly.
-    let residual_fn = |x: &[f64]| -> Result<Vec<f64>> {
-        let mut local_ws = EquilibriumStepWorkspace::new(n_plans);
-        eval_equilibrium_step_ws(
-            templates,
-            pre,
-            x,
-            ra_config,
-            eq_config,
-            enable_ra,
-            step_threads,
-            &mut local_ws,
-        )?;
-        Ok(x.iter()
-            .zip(local_ws.target_premiums.iter())
-            .map(|(&xi, &pi)| xi - pi)
-            .collect())
-    };
+    // Polish with zero-allocation damped Newton-Raphson reusing `ws`.
+    let newton_res = newton_system_into(
+        |x, out| {
+            eval_equilibrium_step_ws(
+                templates,
+                pre,
+                x,
+                ra_config,
+                eq_config,
+                enable_ra,
+                step_threads,
+                &mut ws,
+            )?;
+            for i in 0..n_plans {
+                out[i] = x[i] - ws.target_premiums[i];
+            }
+            Ok(())
+        },
+        &p,
+        eq_config.tol,
+        40,
+    );
 
-    if let Ok((p_polished, n_iters)) = newton_system(residual_fn, &p, eq_config.tol, 40) {
+    if let Ok((p_polished, n_iters)) = newton_res {
         eval_equilibrium_step_ws(
             templates,
             pre,

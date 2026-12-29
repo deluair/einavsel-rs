@@ -7,54 +7,54 @@
   ],
   "threads": 16,
   "n_rows": 5000,
-  "elapsed_ms": 12.508745999999999,
+  "elapsed_ms": 5.122347,
   "efc": {
     "n_obs": 5000,
     "n_enrolled": 2533,
     "used_iv": true,
-    "demand_intercept": 1.0127559925135357,
+    "demand_intercept": 1.0127559925135352,
     "demand_slope": -0.0010150397760042798,
-    "ac_intercept": 493.30351326382805,
-    "ac_slope": 0.25468133547864175,
+    "ac_intercept": 493.3035132638281,
+    "ac_slope": 0.25468133547864164,
     "demand_params": [
-      1.0127559925135357,
+      1.0127559925135352,
       -0.0010150397760042798
     ],
     "ac_params": [
-      493.30351326382805,
-      0.25468133547864175
+      493.3035132638281,
+      0.25468133547864164
     ],
-    "demand_r2": 0.12631331774522636,
+    "demand_r2": 0.12631331774523502,
     "ac_r2": 0.1769872022046366,
     "first_stage_f": 470409.5294094646,
-    "first_stage_robust_f": 481872.4162453777,
+    "first_stage_robust_f": 481872.4162453793,
     "first_stage_p_value": 0,
     "selection_regime": "adverse",
     "eq_regime": "interior",
     "eff_regime": "interior",
-    "ac_slope_at_eq": 0.25468133547864175,
-    "ac_slope_se": 0.011288607909745306,
-    "ac_slope_boot_se": 0.011644609840296626,
-    "p_eq": 661.8692604198048,
-    "p_eq_se": 3.362099593371323,
-    "p_eq_boot_se": 3.3347165210179304,
-    "q_eq": 0.3409323666728986,
-    "q_eq_se": 0.009447848444428501,
-    "p_eff": 487.51936018515545,
-    "p_eff_se": 16.139073394267644,
-    "q_eff": 0.5179044503534456,
-    "q_eff_se": 0.01873150591377925,
-    "mc_at_eq": 576.3266910498123,
+    "ac_slope_at_eq": 0.25468133547864164,
+    "ac_slope_se": 0.011288607909745249,
+    "ac_slope_boot_se": 0.011644609840296617,
+    "p_eq": 661.869260419805,
+    "p_eq_se": 3.362099593371308,
+    "p_eq_boot_se": 3.334716521017914,
+    "q_eq": 0.34093236667289806,
+    "q_eq_se": 0.009447848444428458,
+    "p_eff": 487.5193601851558,
+    "p_eff_se": 16.13907339426756,
+    "q_eff": 0.5179044503534449,
+    "q_eff_se": 0.01873150591377916,
+    "mc_at_eq": 576.3266910498126,
     "welfare_loss": 7.5693233723976405,
-    "welfare_loss_se": 1.109996173554289,
-    "welfare_loss_boot_se": 1.1022590098970275,
-    "welfare_loss_p_value": 0.00000000000655199246018372,
-    "optimal_subsidy": 129.94623480232093,
-    "optimal_subsidy_se": 11.627234458044427,
-    "optimal_subsidy_boot_se": 11.439550493911575,
-    "second_best_subsidy": 129.94623480232093,
-    "p_imperfect_comp": 661.8692604198048,
-    "q_imperfect_comp": 0.3409323666728986,
+    "welfare_loss_se": 1.1099961735542812,
+    "welfare_loss_boot_se": 1.102259009897037,
+    "welfare_loss_p_value": 0.000000000006551992460186489,
+    "optimal_subsidy": 129.9462348023207,
+    "optimal_subsidy_se": 11.627234458044363,
+    "optimal_subsidy_boot_se": 11.439550493911659,
+    "second_best_subsidy": 129.9462348023207,
+    "p_imperfect_comp": 661.869260419805,
+    "q_imperfect_comp": 0.34093236667289806,
     "welfare_loss_imperfect_comp": 7.5693233723976405
   },
   "efc_ols": {
@@ -62,49 +62,49 @@
     "n_enrolled": 2533,
     "used_iv": false,
     "demand_intercept": 1.0172181027708462,
-    "demand_slope": -0.001023988043856638,
-    "ac_intercept": 483.6275980025771,
-    "ac_slope": 0.27678313064815724,
+    "demand_slope": -0.0010239880438566377,
+    "ac_intercept": 483.6275980025772,
+    "ac_slope": 0.2767831306481572,
     "demand_params": [
       1.0172181027708462,
-      -0.001023988043856638
+      -0.0010239880438566377
     ],
     "ac_params": [
-      483.6275980025771,
-      0.27678313064815724
+      483.6275980025772,
+      0.2767831306481572
     ],
-    "demand_r2": 0.12632296426119505,
-    "ac_r2": 0.1781229864308551,
+    "demand_r2": 0.1263229642612047,
+    "ac_r2": 0.17812298643085445,
     "first_stage_f": null,
     "first_stage_robust_f": null,
     "first_stage_p_value": null,
     "selection_regime": "adverse",
     "eq_regime": "interior",
     "eff_regime": "interior",
-    "ac_slope_at_eq": 0.27678313064815724,
-    "ac_slope_se": 0.011211322693539773,
-    "ac_slope_boot_se": 0.011607304263581536,
-    "p_eq": 668.717252732242,
-    "p_eq_se": 3.516247557038746,
-    "p_eq_boot_se": 3.519539719521376,
-    "q_eq": 0.3324596312523729,
-    "q_eq_se": 0.009690348692701644,
-    "p_eff": 467.42519393389233,
-    "p_eff_se": 18.702637370076584,
+    "ac_slope_at_eq": 0.2767831306481572,
+    "ac_slope_se": 0.011211322693539891,
+    "ac_slope_boot_se": 0.011607304263581662,
+    "p_eq": 668.7172527322422,
+    "p_eq_se": 3.516247557038775,
+    "p_eq_boot_se": 3.519539719521398,
+    "q_eq": 0.33245963125237277,
+    "q_eq_se": 0.00969034869270168,
+    "p_eff": 467.42519393389244,
+    "p_eff_se": 18.702637370076733,
     "q_eff": 0.5385802927851702,
-    "q_eff_se": 0.021027143864243297,
-    "mc_at_eq": 578.8536863515326,
-    "welfare_loss": 9.261368875044127,
-    "welfare_loss_se": 1.3251707587228136,
-    "welfare_loss_boot_se": 1.3107366628916197,
-    "welfare_loss_p_value": 0.0000000000015972332524317873,
+    "q_eff_se": 0.021027143864243404,
+    "mc_at_eq": 578.8536863515328,
+    "welfare_loss": 9.261368875044134,
+    "welfare_loss_se": 1.3251707587228252,
+    "welfare_loss_boot_se": 1.3107366628916246,
+    "welfare_loss_p_value": 0.0000000000015972332524320333,
     "optimal_subsidy": 145.57781258952951,
-    "optimal_subsidy_se": 12.94331439332548,
-    "optimal_subsidy_boot_se": 12.701010255910193,
+    "optimal_subsidy_se": 12.943314393325595,
+    "optimal_subsidy_boot_se": 12.701010255910253,
     "second_best_subsidy": 145.57781258952951,
-    "p_imperfect_comp": 668.717252732242,
-    "q_imperfect_comp": 0.3324596312523729,
-    "welfare_loss_imperfect_comp": 9.261368875044127
+    "p_imperfect_comp": 668.7172527322422,
+    "q_imperfect_comp": 0.33245963125237277,
+    "welfare_loss_imperfect_comp": 9.261368875044134
   },
   "bunching": {
     "total_in_window": 3933,
@@ -113,15 +113,15 @@
     "n_excluded_bins": 5,
     "df": 48,
     "r_squared": 0.7954452880844674,
-    "rmse": 13.8744583664865,
+    "rmse": 13.874458366486504,
     "poly_coeffs": [
       51.15355258742077,
       -100.17040193835689,
-      194.67104640919328,
-      399.0487145200261,
-      -409.1227746572523,
+      194.67104640919342,
+      399.04871452002607,
+      -409.12277465725276,
       -690.0861660556416,
-      213.44283580718184,
+      213.4428358071821,
       390.6031524815751
     ],
     "integration_shift_factor": 0.33818831504428765,
@@ -133,18 +133,18 @@
     "elasticity_exact": 0.08712075702534096,
     "elasticity_linear": 0.042790338783974945,
     "elasticity_dynamic": 0.10246850399446174,
-    "se_b": 1.2940537546388602,
-    "se_elasticity_exact": 0.01648598563856455,
-    "se_elasticity_linear": 0.008627025030925734,
-    "t_stat_b": 4.960034152049199,
-    "p_value_b": 0.000000704807873762497,
-    "p_value_elasticity_exact": 0.00000012602491728952852,
+    "se_b": 1.2940537546388624,
+    "se_elasticity_exact": 0.016485985638564564,
+    "se_elasticity_linear": 0.008627025030925746,
+    "t_stat_b": 4.96003415204919,
+    "p_value_b": 0.0000007048078737625289,
+    "p_value_elasticity_exact": 0.00000012602491728953157,
     "bootstrap_valid_reps": 500,
     "bootstrap_failed_reps": 0,
-    "iterative_excess_count": 331.0863604283577,
-    "iterative_shift_factor": 0.33818831504428776,
+    "iterative_excess_count": 331.08636042835786,
+    "iterative_shift_factor": 0.3381883150442879,
     "iterative_convergence_iters": 10,
-    "closed_vs_iterative_diff": 0.00000000000011368683772161603
+    "closed_vs_iterative_diff": 0.00000000000028421709430404007
   },
   "analytic_identities": {
     "efc_closed_form": {
@@ -168,52 +168,52 @@
       "full_model": {
         "label": "FullModel",
         "plan_shares": [
-          0.5163755025599163,
+          0.5163755025599164,
           0.4836244974400835
         ],
         "plan_avg_costs": [
-          1378.9741473628412,
-          4340.340659039409
+          1378.9741473628405,
+          4340.340659039408
         ],
         "equilibrium_premiums": [
           1954.0625074719637,
-          23220.33843135255
+          23220.338431352553
         ],
-        "mean_total_spending": 3764.1935541776634,
+        "mean_total_spending": 3764.193554177664,
         "mean_certainty_equivalent": -2477.8560781294705,
-        "social_welfare": -3257.032669253693
+        "social_welfare": -3257.0326692536923
       },
       "homogeneous_omega": {
         "label": "HomogeneousMoralHazard",
         "plan_shares": [
-          0.5076416314012563,
-          0.4923583685987435
+          0.5076416314012566,
+          0.4923583685987432
         ],
         "plan_avg_costs": [
-          1488.1466087482918,
-          4054.8304631364504
+          1488.1466087482922,
+          4054.8304631364517
         ],
         "equilibrium_premiums": [
           1954.0593475161795,
-          15929.53169934991
+          15929.531699349913
         ],
         "mean_total_spending": 3722.277514162005,
         "mean_certainty_equivalent": -2517.66901722968,
-        "social_welfare": -3227.9496957746424
+        "social_welfare": -3227.949695774643
       },
       "zero_correlation": {
         "label": "ZeroCorrelation",
         "plan_shares": [
-          0.5078760953350172,
-          0.4921239046649826
+          0.5078760953350171,
+          0.49212390466498274
         ],
         "plan_avg_costs": [
-          1451.48619856739,
-          4153.309843132774
+          1451.4861985673901,
+          4153.3098431327735
         ],
         "equilibrium_premiums": [
           1954.062011975913,
-          16816.22825070597
+          16816.22825070596
         ],
         "mean_total_spending": 3744.957332672123,
         "mean_certainty_equivalent": -2504.209008975371,
@@ -222,89 +222,89 @@
       "zero_moral_hazard": {
         "label": "ZeroMoralHazard",
         "plan_shares": [
-          0.6169029065179207,
-          0.3830970934820798
+          0.6169029065179208,
+          0.3830970934820797
         ],
         "plan_avg_costs": [
           1200.0975270196395,
-          3496.43462235991
+          3496.4346223599105
         ],
         "equilibrium_premiums": [
           1607.0620534959999,
-          17182.933734592527
+          17182.933734592523
         ],
-        "mean_total_spending": 2921.931063961036,
+        "mean_total_spending": 2921.9310639610367,
         "mean_certainty_equivalent": -2780.6426731137985,
         "social_welfare": -2939.0534641830895
       },
-      "selection_on_moral_hazard_share": 0.1332772069016749,
-      "smh_welfare_loss": 29.08297347905045
+      "selection_on_moral_hazard_share": 0.13327720690167447,
+      "smh_welfare_loss": 29.082973479049542
     },
     "notch_structural_elasticity": 0.09244101957138535,
     "aca_four_plan_transfers": {
       "n_plans": 4,
       "total_member_months": 120000,
-      "state_avg_premium": 465,
-      "adjusted_premium_base": 399.9,
+      "state_avg_premium": 465.00000000000006,
+      "adjusted_premium_base": 399.90000000000003,
       "hcrp_charge_rate": 0.012903225806451613,
-      "ra_zero_sum_residual": 0.000000001280568540096283,
+      "ra_zero_sum_residual": -0.000000007101334631443024,
       "hcrp_zero_sum_residual": 0.000000000029103830456733704,
       "rc_total_collections": 1381852.9527999067,
-      "rc_total_statutory_payouts": 2560455.416292896,
-      "rc_proration_factor": 0.5396903004078059,
-      "rc_net_fiscal_outlay": -0.00000000010186340659856796,
+      "rc_total_statutory_payouts": 2560455.416292901,
+      "rc_proration_factor": 0.5396903004078047,
+      "rc_net_fiscal_outlay": -0.000000000007275957614183426,
       "plan_transfers": [
         {
           "plan_id": "Bronze",
-          "market_share": 0.3333333333333333,
-          "relative_risk_index": 0.6311956301840986,
+          "market_share": 0.33333333333333337,
+          "relative_risk_index": 0.6311956301840985,
           "relative_rating_index": 0.7389790511755309,
-          "ra_transfer_pmpm": -43.102590054473744,
-          "ra_transfer_total": -1724103.6021789499,
+          "ra_transfer_pmpm": -43.1025900544738,
+          "ra_transfer_total": -1724103.602178952,
           "hcrp_transfer_total": -150645.16129032258,
           "rc_cost_ratio": 0.7731798555856045,
           "rc_transfer_realized": -1381852.9527999067,
           "margin_pre_transfer": 3700000,
-          "margin_post_transfer": 443398.28373082075
+          "margin_post_transfer": 443398.28373081866
         },
         {
           "plan_id": "Silver",
           "market_share": 0.4166666666666667,
-          "relative_risk_index": 0.9351891563827637,
+          "relative_risk_index": 0.9351891563827636,
           "relative_rating_index": 0.978227952867916,
-          "ra_transfer_pmpm": -17.211214714412403,
-          "ra_transfer_total": -860560.7357206201,
+          "ra_transfer_pmpm": -17.21121471441245,
+          "ra_transfer_total": -860560.7357206225,
           "hcrp_transfer_total": -206774.1935483871,
-          "rc_cost_ratio": 1.0429649076493923,
-          "rc_transfer_realized": 61385.4492155848,
+          "rc_cost_ratio": 1.0429649076493925,
+          "rc_transfer_realized": 61385.44921558571,
           "margin_pre_transfer": 100000,
-          "margin_post_transfer": -905949.4800534224
+          "margin_post_transfer": -905949.4800534238
         },
         {
           "plan_id": "Gold",
-          "market_share": 0.16666666666666666,
-          "relative_risk_index": 1.4420392474205947,
+          "market_share": 0.16666666666666669,
+          "relative_risk_index": 1.4420392474205943,
           "relative_rating_index": 1.2769558004313177,
-          "ra_transfer_pmpm": 66.01687045101187,
-          "ra_transfer_total": 1320337.4090202374,
+          "ra_transfer_pmpm": 66.01687045101171,
+          "ra_transfer_total": 1320337.4090202341,
           "hcrp_transfer_total": 210322.5806451613,
-          "rc_cost_ratio": 1.1899630340209701,
-          "rc_transfer_realized": 640451.0272453724,
+          "rc_cost_ratio": 1.1899630340209706,
+          "rc_transfer_realized": 640451.027245373,
           "margin_pre_transfer": -3220000,
-          "margin_post_transfer": -1048888.983089229
+          "margin_post_transfer": -1048888.9830892317
         },
         {
           "plan_id": "Platinum",
-          "market_share": 0.08333333333333333,
-          "relative_risk_index": 1.9151932025085976,
+          "market_share": 0.08333333333333334,
+          "relative_risk_index": 1.9151932025085974,
           "relative_rating_index": 1.5990324300956609,
-          "ra_transfer_pmpm": 126.43269288793338,
-          "ra_transfer_total": 1264326.928879334,
+          "ra_transfer_pmpm": 126.43269288793331,
+          "ra_transfer_total": 1264326.9288793332,
           "hcrp_transfer_total": 147096.7741935484,
           "rc_cost_ratio": 1.277372984919414,
-          "rc_transfer_realized": 680016.4763389494,
+          "rc_transfer_realized": 680016.476338948,
           "margin_pre_transfer": -3040000,
-          "margin_post_transfer": -948559.8205881683
+          "margin_post_transfer": -948559.8205881704
         }
       ]
     }

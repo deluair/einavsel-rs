@@ -14,7 +14,7 @@ use crate::linalg::{
     qr_solve_in_place_no_alloc, Matrix, QrFactorization,
 };
 use crate::optim::{brent_minimize, brent_root, quad_gk15};
-use crate::rng::Rng;
+use crate::rng::{FastUniformRange, Rng};
 use crate::stats::{
     f_sf, neumaier_sum, normal_cdf, normal_inv_cdf, normal_pdf, normal_two_sided_p, quantile,
     ConfidenceInterval, Welford,
@@ -1115,8 +1115,12 @@ fn solve_second_best_subsidy_general(
     Ok(s_star)
 }
 
-/// Demean optional covariate matrix over `mean_indices` so evaluated curves sit at $\bar{\mathbf{x}}_{\text{ref}} = \mathbf{0}$.
-fn demean_covariates_at(cov: &Option<Matrix>, mean_indices: &[usize]) -> Result<Option<Matrix>> {
+/// Demean optional covariate matrix over `mean_indices` (`None` = full population `0..n`)
+/// so evaluated curves sit at $\bar{\mathbf{x}}_{\text{ref}} = \mathbf{0}$.
+fn demean_covariates_at(
+    cov: &Option<Matrix>,
+    mean_indices: Option<&[usize]>,
+) -> Result<Option<Matrix>> {
     let Some(x) = cov else {
         return Ok(None);
     };
@@ -1125,78 +1129,212 @@ fn demean_covariates_at(cov: &Option<Matrix>, mean_indices: &[usize]) -> Result<
     if k == 0 {
         return Ok(None);
     }
-    if mean_indices.is_empty() {
-        return Err(EinavselError::insufficient_data(
-            "efc::demean_covariates_at",
-            1,
-            0,
-        ));
-    }
+    let x_data = x.as_slice();
     let mut out = Matrix::zeros(n, k)?;
-    let mut ref_buf = Vec::with_capacity(mean_indices.len());
-    for c in 0..k {
-        ref_buf.clear();
-        for &r in mean_indices {
-            ref_buf.push(x.get(r, c)?);
+    let out_data = out.as_mut_slice();
+    let mut means = vec![0.0_f64; k];
+    match mean_indices {
+        None => {
+            if n == 0 {
+                return Err(EinavselError::insufficient_data(
+                    "efc::demean_covariates_at",
+                    1,
+                    0,
+                ));
+            }
+            let mut comps = vec![0.0_f64; k];
+            for r in 0..n {
+                let row = &x_data[r * k..(r + 1) * k];
+                for c in 0..k {
+                    let v = row[c];
+                    let s = means[c];
+                    let t = s + v;
+                    if s.abs() >= v.abs() {
+                        comps[c] += (s - t) + v;
+                    } else {
+                        comps[c] += (v - t) + s;
+                    }
+                    means[c] = t;
+                }
+            }
+            let inv_n = 1.0 / (n as f64);
+            for c in 0..k {
+                means[c] = (means[c] + comps[c]) * inv_n;
+            }
         }
-        let mean = neumaier_sum(&ref_buf) / (mean_indices.len() as f64);
-        for r in 0..n {
-            out.set(r, c, x.get(r, c)? - mean)?;
+        Some(indices) => {
+            if indices.is_empty() {
+                return Err(EinavselError::insufficient_data(
+                    "efc::demean_covariates_at",
+                    1,
+                    0,
+                ));
+            }
+            let mut comps = vec![0.0_f64; k];
+            for &r in indices {
+                let row = &x_data[r * k..(r + 1) * k];
+                for c in 0..k {
+                    let v = row[c];
+                    let s = means[c];
+                    let t = s + v;
+                    if s.abs() >= v.abs() {
+                        comps[c] += (s - t) + v;
+                    } else {
+                        comps[c] += (v - t) + s;
+                    }
+                    means[c] = t;
+                }
+            }
+            let inv_m = 1.0 / (indices.len() as f64);
+            for c in 0..k {
+                means[c] = (means[c] + comps[c]) * inv_m;
+            }
+        }
+    }
+    for r in 0..n {
+        let src = &x_data[r * k..(r + 1) * k];
+        let dst = &mut out_data[r * k..(r + 1) * k];
+        for c in 0..k {
+            dst[c] = src[c] - means[c];
         }
     }
     Ok(Some(out))
 }
 
-/// Build structural design matrix `[1, price_basis..., covariates...]` over row indices.
+/// Build structural design matrix `[1, price_basis..., covariates...]` over row indices
+/// (`None` = all rows `0..prices.len()`) directly on flat backing slices.
 fn build_design_matrix(
     prices: &[f64],
-    indices: &[usize],
+    indices: Option<&[usize]>,
     poly_degree: usize,
     price_mean: f64,
     price_scale: f64,
     demeaned_cov: &Option<Matrix>,
 ) -> Result<Matrix> {
-    let n = indices.len();
+    let n = indices.map_or(prices.len(), <[usize]>::len);
     let k_cov = demeaned_cov.as_ref().map_or(0, Matrix::cols);
     let cols = 1 + poly_degree + k_cov;
     let mut mat = Matrix::zeros(n, cols)?;
+    let data = mat.as_mut_slice();
+    let inv_scale = 1.0 / price_scale;
+    let cov_slice = demeaned_cov.as_ref().map(Matrix::as_slice);
 
-    for (row_out, &orig_idx) in indices.iter().enumerate() {
-        mat.set(row_out, 0, 1.0)?;
-        let u = (prices[orig_idx] - price_mean) / price_scale;
-        let mut pow = u;
-        for deg in 1..=poly_degree {
-            mat.set(row_out, deg, pow)?;
-            pow *= u;
+    if poly_degree == 1 && price_mean == 0.0 && price_scale == 1.0 && k_cov == 0 {
+        match indices {
+            None => {
+                for (r, &p) in prices.iter().enumerate() {
+                    let off = r * 2;
+                    data[off] = 1.0;
+                    data[off + 1] = p;
+                }
+            }
+            Some(idx_slice) => {
+                for (r, &orig) in idx_slice.iter().enumerate() {
+                    let off = r * 2;
+                    data[off] = 1.0;
+                    data[off + 1] = prices[orig];
+                }
+            }
         }
-        if let Some(ref x) = demeaned_cov {
-            for c in 0..k_cov {
-                mat.set(row_out, 1 + poly_degree + c, x.get(orig_idx, c)?)?;
+        return Ok(mat);
+    }
+
+    match indices {
+        None => {
+            for (r, &p) in prices.iter().enumerate() {
+                let off = r * cols;
+                data[off] = 1.0;
+                let u = (p - price_mean) * inv_scale;
+                let mut pow = u;
+                for deg in 1..=poly_degree {
+                    data[off + deg] = pow;
+                    pow *= u;
+                }
+                if let Some(x) = cov_slice {
+                    data[off + 1 + poly_degree..off + cols]
+                        .copy_from_slice(&x[r * k_cov..(r + 1) * k_cov]);
+                }
+            }
+        }
+        Some(idx_slice) => {
+            for (r, &orig) in idx_slice.iter().enumerate() {
+                let off = r * cols;
+                data[off] = 1.0;
+                let u = (prices[orig] - price_mean) * inv_scale;
+                let mut pow = u;
+                for deg in 1..=poly_degree {
+                    data[off + deg] = pow;
+                    pow *= u;
+                }
+                if let Some(x) = cov_slice {
+                    data[off + 1 + poly_degree..off + cols]
+                        .copy_from_slice(&x[orig * k_cov..(orig + 1) * k_cov]);
+                }
             }
         }
     }
     Ok(mat)
 }
 
-/// Build instrument matrix `[1, Z_excl, covariates...]` over row indices.
+/// Build instrument matrix `[1, Z_excl, covariates...]` over row indices
+/// (`None` = all rows `0..instruments.rows()`) directly on flat backing slices.
 fn build_instrument_matrix(
     instruments: &Matrix,
-    indices: &[usize],
+    indices: Option<&[usize]>,
     demeaned_cov: &Option<Matrix>,
 ) -> Result<Matrix> {
-    let n = indices.len();
+    let n = indices.map_or(instruments.rows(), <[usize]>::len);
     let l_excl = instruments.cols();
     let k_cov = demeaned_cov.as_ref().map_or(0, Matrix::cols);
     let cols = 1 + l_excl + k_cov;
     let mut mat = Matrix::zeros(n, cols)?;
-    for (row_out, &orig_idx) in indices.iter().enumerate() {
-        mat.set(row_out, 0, 1.0)?;
-        for j in 0..l_excl {
-            mat.set(row_out, 1 + j, instruments.get(orig_idx, j)?)?;
+    let data = mat.as_mut_slice();
+    let z_slice = instruments.as_slice();
+    let cov_slice = demeaned_cov.as_ref().map(Matrix::as_slice);
+
+    if l_excl == 1 && k_cov == 0 {
+        match indices {
+            None => {
+                for (r, &zv) in z_slice.iter().enumerate() {
+                    let off = r * 2;
+                    data[off] = 1.0;
+                    data[off + 1] = zv;
+                }
+            }
+            Some(idx_slice) => {
+                for (r, &orig) in idx_slice.iter().enumerate() {
+                    let off = r * 2;
+                    data[off] = 1.0;
+                    data[off + 1] = z_slice[orig];
+                }
+            }
         }
-        if let Some(ref x) = demeaned_cov {
-            for c in 0..k_cov {
-                mat.set(row_out, 1 + l_excl + c, x.get(orig_idx, c)?)?;
+        return Ok(mat);
+    }
+
+    match indices {
+        None => {
+            for r in 0..n {
+                let off = r * cols;
+                data[off] = 1.0;
+                data[off + 1..off + 1 + l_excl]
+                    .copy_from_slice(&z_slice[r * l_excl..(r + 1) * l_excl]);
+                if let Some(x) = cov_slice {
+                    data[off + 1 + l_excl..off + cols]
+                        .copy_from_slice(&x[r * k_cov..(r + 1) * k_cov]);
+                }
+            }
+        }
+        Some(idx_slice) => {
+            for (r, &orig) in idx_slice.iter().enumerate() {
+                let off = r * cols;
+                data[off] = 1.0;
+                data[off + 1..off + 1 + l_excl]
+                    .copy_from_slice(&z_slice[orig * l_excl..(orig + 1) * l_excl]);
+                if let Some(x) = cov_slice {
+                    data[off + 1 + l_excl..off + cols]
+                        .copy_from_slice(&x[orig * k_cov..(orig + 1) * k_cov]);
+                }
             }
         }
     }
@@ -1293,10 +1431,14 @@ fn fit_ols_qr(w: &Matrix, y: &[f64]) -> Result<RegressionFit> {
     })
 }
 
-fn fit_2sls_qr(w: &Matrix, z: &Matrix, y: &[f64]) -> Result<RegressionFit> {
+fn fit_2sls_qr_with_qr(
+    w: &Matrix,
+    qr_z: &QrFactorization,
+    l: usize,
+    y: &[f64],
+) -> Result<RegressionFit> {
     let n = w.rows();
     let k = w.cols();
-    let l = z.cols();
     if l < k {
         return Err(EinavselError::invalid_param(
             "instruments",
@@ -1310,9 +1452,6 @@ fn fit_2sls_qr(w: &Matrix, z: &Matrix, y: &[f64]) -> Result<RegressionFit> {
             n,
         ));
     }
-    // Step 1: thin QR of Z = Q_Z R_Z. Require full column rank so collinear instruments
-    // never project W onto spurious directions in col(Z)^perp.
-    let qr_z = z.qr()?;
     if qr_z.rank < l {
         return Err(EinavselError::singular(
             "efc::fit_2sls_qr",
@@ -1320,31 +1459,72 @@ fn fit_2sls_qr(w: &Matrix, z: &Matrix, y: &[f64]) -> Result<RegressionFit> {
         ));
     }
     // Step 2: project W and y onto col(Z): M = Q_Z^T W (l x k), qz_t_y = Q_Z^T y (l).
-    // Because Q_Z has orthonormal columns, factoring tiny l x k matrix M = Q_M R_M yields
-    // the exact R factor, bread (W_hat^T W_hat)^{-1} = R_M^{-1} R_M^{-T}, and 2SLS estimate
-    // without a second O(N k^2) QR pass (improving both speed and numerical accuracy).
     let qz_t_w = qr_z.q.transpose_matmul(w)?;
     let qz_t_y = qr_z.q.transpose_matvec(y)?;
     let qr_m = qz_t_w.qr()?;
     let params = qr_m.solve_least_squares(&qz_t_y)?;
     let bread = qr_m.xtx_inverse()?;
 
-    // Step 3: materialize W_hat = Q_Z M for influence scores and evaluate structural residuals
-    // using UNPROJECTED regressors W.
-    let w_hat = qr_z.q.matmul(&qz_t_w)?;
-    let fitted = w.matvec(&params)?;
-    let r2 = compute_linear_r2(y, &fitted);
+    // Step 3: fuse W_hat[i, :] = Q_Z[i, :] * M, structural residual y[i] - W[i, :] * params,
+    // R^2, and influence scores into a single pass without materializing an N x k W_hat matrix.
+    let q_data = qr_z.q.as_slice();
+    let m_data = qz_t_w.as_slice();
+    let w_data = w.as_slice();
     let mut scores = Matrix::zeros(n, k)?;
-    let wh_data = w_hat.as_slice();
     let s_data = scores.as_mut_slice();
-    for i in 0..n {
-        let resid = y[i] - fitted[i];
-        let wh_row = &wh_data[i * k..(i + 1) * k];
-        let s_row = &mut s_data[i * k..(i + 1) * k];
-        for j in 0..k {
-            s_row[j] = wh_row[j] * resid;
+
+    let y_mean = neumaier_sum(y) / (n as f64);
+    let mut tss = 0.0_f64;
+    let mut rss = 0.0_f64;
+
+    if l == 2 && k == 2 {
+        let m00 = m_data[0];
+        let m01 = m_data[1];
+        let m10 = m_data[2];
+        let m11 = m_data[3];
+        let b0 = params[0];
+        let b1 = params[1];
+        for i in 0..n {
+            let yi = y[i];
+            let dy = yi - y_mean;
+            tss += dy * dy;
+            let w0 = w_data[i * 2];
+            let w1 = w_data[i * 2 + 1];
+            let resid = yi - (b0 * w0 + b1 * w1);
+            rss += resid * resid;
+            let q0 = q_data[i * 2];
+            let q1 = q_data[i * 2 + 1];
+            s_data[i * 2] = (q0 * m00 + q1 * m10) * resid;
+            s_data[i * 2 + 1] = (q0 * m01 + q1 * m11) * resid;
+        }
+    } else {
+        for i in 0..n {
+            let yi = y[i];
+            let dy = yi - y_mean;
+            tss += dy * dy;
+            let w_row = &w_data[i * k..(i + 1) * k];
+            let resid = yi - dot_unrolled4_raw(w_row, &params);
+            rss += resid * resid;
+            let q_row = &q_data[i * l..(i + 1) * l];
+            let s_row = &mut s_data[i * k..(i + 1) * k];
+            for (c, &qc) in q_row.iter().enumerate() {
+                if qc != 0.0 {
+                    let m_row = &m_data[c * k..(c + 1) * k];
+                    for j in 0..k {
+                        s_row[j] += qc * m_row[j];
+                    }
+                }
+            }
+            for sv in s_row.iter_mut() {
+                *sv *= resid;
+            }
         }
     }
+    let r2 = if n < 2 || tss <= 1e-30 {
+        0.0
+    } else {
+        (1.0 - rss / tss).clamp(-1.0, 1.0)
+    };
 
     Ok(RegressionFit {
         params,
@@ -1354,18 +1534,24 @@ fn fit_2sls_qr(w: &Matrix, z: &Matrix, y: &[f64]) -> Result<RegressionFit> {
     })
 }
 
+fn fit_2sls_qr(w: &Matrix, z: &Matrix, y: &[f64]) -> Result<RegressionFit> {
+    let l = z.cols();
+    let qr_z = z.qr()?;
+    fit_2sls_qr_with_qr(w, &qr_z, l, y)
+}
+
 /// Compute homoskedastic first-stage partial $F$, heteroskedasticity/cluster-robust first-stage
-/// Wald $F$, and first-stage $p$-value for excluded instruments on endogenous price $p$.
-fn compute_first_stage_diagnostics(
+/// Wald $F$, and first-stage $p$-value for excluded instruments on endogenous price $p$,
+/// reusing the precomputed full-sample instrument matrix `z_full` and its QR factorization `qr_u`.
+fn compute_first_stage_diagnostics_with_qr(
     prices: &[f64],
-    instruments: &Matrix,
+    z_full: &Matrix,
+    qr_u: &QrFactorization,
+    l_excl: usize,
     demeaned_cov: &Option<Matrix>,
     cluster_ids: &Option<Vec<u64>>,
 ) -> Result<(f64, f64, f64)> {
     let n = prices.len();
-    let indices: Vec<usize> = (0..n).collect();
-    let z_full = build_instrument_matrix(instruments, &indices, demeaned_cov)?;
-    let l_excl = instruments.cols();
     let k_cov = demeaned_cov.as_ref().map_or(0, Matrix::cols);
     let total_cols = z_full.cols();
     if n <= total_cols {
@@ -1376,8 +1562,7 @@ fn compute_first_stage_diagnostics(
         ));
     }
 
-    // Unrestricted regression: p on [1, Z_excl, X].
-    let qr_u = z_full.qr()?;
+    // Unrestricted regression: p on [1, Z_excl, X] reusing precomputed qr_u.
     let b_u = qr_u.solve_least_squares(prices)?;
     let bread_u = qr_u.xtx_inverse()?;
     let fit_u = z_full.matvec(&b_u)?;
@@ -1395,32 +1580,52 @@ fn compute_first_stage_diagnostics(
     }
     rss_u += rss_u_comp;
 
-    // Restricted regression: p on [1, X].
-    let mut z_res = Matrix::zeros(n, 1 + k_cov)?;
-    for i in 0..n {
-        z_res.set(i, 0, 1.0)?;
-        if let Some(ref x) = demeaned_cov {
-            for c in 0..k_cov {
-                z_res.set(i, 1 + c, x.get(i, c)?)?;
+    // Restricted regression: p on [1, X]. When k_cov == 0, intercept-only projection is
+    // analytically mean(p), avoiding an O(N) matrix allocation and QR factorization.
+    let rss_r = if k_cov == 0 {
+        let p_mean = neumaier_sum(prices) / (n as f64);
+        let mut s = 0.0_f64;
+        let mut c = 0.0_f64;
+        for &p in prices {
+            let d = p - p_mean;
+            let sq = d * d;
+            let t = s + sq;
+            if s.abs() >= sq.abs() {
+                c += (s - t) + sq;
+            } else {
+                c += (sq - t) + s;
+            }
+            s = t;
+        }
+        s + c
+    } else {
+        let mut z_res = Matrix::zeros(n, 1 + k_cov)?;
+        let zr_data = z_res.as_mut_slice();
+        let x_data = demeaned_cov.as_ref().map(Matrix::as_slice);
+        let rc = 1 + k_cov;
+        for i in 0..n {
+            zr_data[i * rc] = 1.0;
+            if let Some(xs) = x_data {
+                zr_data[i * rc + 1..i * rc + rc].copy_from_slice(&xs[i * k_cov..(i + 1) * k_cov]);
             }
         }
-    }
-    let qr_r = z_res.qr()?;
-    let b_r = qr_r.solve_least_squares(prices)?;
-    let fit_r = z_res.matvec(&b_r)?;
-    let mut rss_r = 0.0_f64;
-    let mut rss_r_comp = 0.0_f64;
-    for (&p, &pf) in prices.iter().zip(fit_r.iter()) {
-        let sq = (p - pf) * (p - pf);
-        let t = rss_r + sq;
-        if rss_r.abs() >= sq.abs() {
-            rss_r_comp += (rss_r - t) + sq;
-        } else {
-            rss_r_comp += (sq - t) + rss_r;
+        let qr_r = z_res.qr()?;
+        let b_r = qr_r.solve_least_squares(prices)?;
+        let fit_r = z_res.matvec(&b_r)?;
+        let mut s = 0.0_f64;
+        let mut c = 0.0_f64;
+        for (&p, &pf) in prices.iter().zip(fit_r.iter()) {
+            let sq = (p - pf) * (p - pf);
+            let t = s + sq;
+            if s.abs() >= sq.abs() {
+                c += (s - t) + sq;
+            } else {
+                c += (sq - t) + s;
+            }
+            s = t;
         }
-        rss_r = t;
-    }
-    rss_r += rss_r_comp;
+        s + c
+    };
 
     let df_denom = (n - total_cols) as f64;
     let f_homosk = if rss_u <= 1e-30 {
@@ -1431,6 +1636,8 @@ fn compute_first_stage_diagnostics(
 
     // Heteroskedasticity-robust (HC1) or cluster-robust Wald F on pi_excl = b_u[1..=l_excl].
     let mut meat = Matrix::zeros(total_cols, total_cols)?;
+    let meat_data = meat.as_mut_slice();
+    let z_data = z_full.as_slice();
     let mut p_df_denom = df_denom;
     if let Some(ref cids) = cluster_ids {
         let mut c_map: HashMap<u64, Vec<f64>> = HashMap::new();
@@ -1439,8 +1646,9 @@ fn compute_first_stage_diagnostics(
             let entry = c_map
                 .entry(cids[i])
                 .or_insert_with(|| vec![0.0; total_cols]);
-            for (j, slot) in entry.iter_mut().enumerate().take(total_cols) {
-                *slot += z_full.get(i, j)? * resid;
+            let z_row = &z_data[i * total_cols..(i + 1) * total_cols];
+            for j in 0..total_cols {
+                entry[j] += z_row[j] * resid;
             }
         }
         let g = c_map.len();
@@ -1455,30 +1663,45 @@ fn compute_first_stage_diagnostics(
         let scale = ((g as f64) / ((g - 1) as f64)) * (((n - 1) as f64) / df_denom);
         for psi in c_map.values() {
             for a in 0..total_cols {
+                let sa = scale * psi[a];
                 for b in a..total_cols {
-                    let prev = meat.get(a, b)?;
-                    meat.set(a, b, prev + scale * psi[a] * psi[b])?;
+                    meat_data[a * total_cols + b] += sa * psi[b];
                 }
             }
         }
     } else {
         let scale = (n as f64) / df_denom;
-        for i in 0..n {
-            let resid = prices[i] - fit_u[i];
-            let r2_s = scale * resid * resid;
-            for a in 0..total_cols {
-                let za = z_full.get(i, a)?;
-                for b in a..total_cols {
-                    let prev = meat.get(a, b)?;
-                    meat.set(a, b, prev + r2_s * za * z_full.get(i, b)?)?;
+        if total_cols == 2 {
+            let (mut m00, mut m01, mut m11) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for i in 0..n {
+                let resid = prices[i] - fit_u[i];
+                let r2_s = scale * resid * resid;
+                let z0 = z_data[i * 2];
+                let z1 = z_data[i * 2 + 1];
+                m00 += r2_s * z0 * z0;
+                m01 += r2_s * z0 * z1;
+                m11 += r2_s * z1 * z1;
+            }
+            meat_data[0] = m00;
+            meat_data[1] = m01;
+            meat_data[3] = m11;
+        } else {
+            for i in 0..n {
+                let resid = prices[i] - fit_u[i];
+                let r2_s = scale * resid * resid;
+                let z_row = &z_data[i * total_cols..(i + 1) * total_cols];
+                for a in 0..total_cols {
+                    let sza = r2_s * z_row[a];
+                    for b in a..total_cols {
+                        meat_data[a * total_cols + b] += sza * z_row[b];
+                    }
                 }
             }
         }
     }
     for a in 0..total_cols {
         for b in (a + 1)..total_cols {
-            let v = meat.get(a, b)?;
-            meat.set(b, a, v)?;
+            meat_data[b * total_cols + a] = meat_data[a * total_cols + b];
         }
     }
 
@@ -1971,21 +2194,523 @@ struct EfcCoreFit {
     ac_r2: f64,
 }
 
+#[inline]
+fn neumaier_push(sum: &mut f64, comp: &mut f64, val: f64) {
+    let t = *sum + val;
+    if sum.abs() >= val.abs() {
+        *comp += (*sum - t) + val;
+    } else {
+        *comp += (val - t) + *sum;
+    }
+    *sum = t;
+}
+
+/// Exact centered-coordinate 2-column Linear-Linear OLS / single-IV 2SLS core fit.
+///
+/// Computes demand $D(p) = \alpha_D + \beta_D p$, average cost $AC(p) = \alpha_C + \beta_C p$,
+/// first-stage $F$-diagnostics (when IV), and stacked HC1 sandwich covariance in 3 contiguous
+/// streaming passes with zero $N \times k$ matrix allocations (QR/Q/Householder/scores avoided).
+/// Returns `Ok(None)` when the design is near-collinear so the caller falls back to Householder QR.
+fn try_fit_efc_core_linear2(
+    data: &EfcDataset,
+    config: &EfcConfig,
+    n: usize,
+    n_enrolled: usize,
+) -> Result<Option<EfcCoreFit>> {
+    if config.demand_spec != DemandSpec::Linear
+        || config.cost_spec != AverageCostSpec::Linear
+        || data.covariates.is_some()
+        || data.cluster_ids.is_some()
+    {
+        return Ok(None);
+    }
+    let z_opt = match &data.instruments {
+        None => None,
+        Some(z) if z.cols() == 1 => Some(z.as_slice()),
+        Some(_) => return Ok(None),
+    };
+    if n <= 2 || n_enrolled <= 2 {
+        return Ok(None);
+    }
+
+    let enrolled = &data.enrolled;
+    let price = &data.price;
+    let cost = &data.cost;
+
+    // Pass 1: 64-row panel-compensated sample means (eliminates 63/64 Neumaier branches).
+    const PANEL: usize = 64;
+    let (mut p_sum, mut p_comp) = (0.0_f64, 0.0_f64);
+    let (mut z_sum, mut z_comp) = (0.0_f64, 0.0_f64);
+    let (mut pc_sum, mut pc_comp) = (0.0_f64, 0.0_f64);
+    let (mut zc_sum, mut zc_comp) = (0.0_f64, 0.0_f64);
+    let (mut cc_sum, mut cc_comp) = (0.0_f64, 0.0_f64);
+
+    if let Some(z_slice) = z_opt {
+        for r0 in (0..n).step_by(PANEL) {
+            let r_end = (r0 + PANEL).min(n);
+            let (mut lp, mut lz, mut lpc, mut lzc, mut lcc) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for i in r0..r_end {
+                let p = price[i];
+                let z = z_slice[i];
+                let y = enrolled[i];
+                let c = cost[i].unwrap_or(0.0);
+                lp += p;
+                lz += z;
+                lpc += y * p;
+                lzc += y * z;
+                lcc += y * c;
+            }
+            neumaier_push(&mut p_sum, &mut p_comp, lp);
+            neumaier_push(&mut z_sum, &mut z_comp, lz);
+            neumaier_push(&mut pc_sum, &mut pc_comp, lpc);
+            neumaier_push(&mut zc_sum, &mut zc_comp, lzc);
+            neumaier_push(&mut cc_sum, &mut cc_comp, lcc);
+        }
+    } else {
+        for r0 in (0..n).step_by(PANEL) {
+            let r_end = (r0 + PANEL).min(n);
+            let (mut lp, mut lpc, mut lcc) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for i in r0..r_end {
+                let p = price[i];
+                let y = enrolled[i];
+                let c = cost[i].unwrap_or(0.0);
+                lp += p;
+                lpc += y * p;
+                lcc += y * c;
+            }
+            neumaier_push(&mut p_sum, &mut p_comp, lp);
+            neumaier_push(&mut pc_sum, &mut pc_comp, lpc);
+            neumaier_push(&mut cc_sum, &mut cc_comp, lcc);
+        }
+    }
+
+    let n_f = n as f64;
+    let ne_f = n_enrolled as f64;
+    let p_bar = (p_sum + p_comp) / n_f;
+    let y_bar = ne_f / n_f;
+    let z_bar = (z_sum + z_comp) / n_f;
+    let pc_bar = (pc_sum + pc_comp) / ne_f;
+    let zc_bar = (zc_sum + zc_comp) / ne_f;
+    let cc_bar = (cc_sum + cc_comp) / ne_f;
+
+    // Pass 2: branchless 64-row panel-compensated centered Gram moments.
+    let (mut spp_d, mut spp_d_c) = (0.0_f64, 0.0_f64);
+    let (mut spy_d, mut spy_d_c) = (0.0_f64, 0.0_f64);
+    let (mut szz_d, mut szz_d_c) = (0.0_f64, 0.0_f64);
+    let (mut szp_d, mut szp_d_c) = (0.0_f64, 0.0_f64);
+    let (mut szy_d, mut szy_d_c) = (0.0_f64, 0.0_f64);
+    let (mut spp_c, mut spp_c_comp) = (0.0_f64, 0.0_f64);
+    let (mut spc_c, mut spc_c_comp) = (0.0_f64, 0.0_f64);
+    let (mut scc_c, mut scc_c_comp) = (0.0_f64, 0.0_f64);
+    let (mut szz_c, mut szz_c_comp) = (0.0_f64, 0.0_f64);
+    let (mut szp_c, mut szp_c_comp) = (0.0_f64, 0.0_f64);
+    let (mut szc_c, mut szc_c_comp) = (0.0_f64, 0.0_f64);
+
+    if let Some(z_slice) = z_opt {
+        for r0 in (0..n).step_by(PANEL) {
+            let r_end = (r0 + PANEL).min(n);
+            let (mut lpp_d, mut lzz_d, mut lzp_d, mut lzy_d) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut lpp_c, mut lcc_c, mut lzz_c, mut lzp_c, mut lzc_c) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for i in r0..r_end {
+                let p = price[i];
+                let z = z_slice[i];
+                let y = enrolled[i];
+                let c = cost[i].unwrap_or(0.0);
+                let dp = p - p_bar;
+                let dz = z - z_bar;
+                let dy = y - y_bar;
+                lpp_d += dp * dp;
+                lzz_d += dz * dz;
+                lzp_d += dz * dp;
+                lzy_d += dz * dy;
+
+                let dpc = p - pc_bar;
+                let dzc = z - zc_bar;
+                let dcc = c - cc_bar;
+                let ydpc = y * dpc;
+                let ydzc = y * dzc;
+                lpp_c += ydpc * dpc;
+                lcc_c += y * dcc * dcc;
+                lzz_c += ydzc * dzc;
+                lzp_c += ydzc * dpc;
+                lzc_c += ydzc * dcc;
+            }
+            neumaier_push(&mut spp_d, &mut spp_d_c, lpp_d);
+            neumaier_push(&mut szz_d, &mut szz_d_c, lzz_d);
+            neumaier_push(&mut szp_d, &mut szp_d_c, lzp_d);
+            neumaier_push(&mut szy_d, &mut szy_d_c, lzy_d);
+            neumaier_push(&mut spp_c, &mut spp_c_comp, lpp_c);
+            neumaier_push(&mut scc_c, &mut scc_c_comp, lcc_c);
+            neumaier_push(&mut szz_c, &mut szz_c_comp, lzz_c);
+            neumaier_push(&mut szp_c, &mut szp_c_comp, lzp_c);
+            neumaier_push(&mut szc_c, &mut szc_c_comp, lzc_c);
+        }
+    } else {
+        for r0 in (0..n).step_by(PANEL) {
+            let r_end = (r0 + PANEL).min(n);
+            let (mut lpp_d, mut lpy_d) = (0.0_f64, 0.0_f64);
+            let (mut lpp_c, mut lpc_c, mut lcc_c) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for i in r0..r_end {
+                let p = price[i];
+                let y = enrolled[i];
+                let c = cost[i].unwrap_or(0.0);
+                let dp = p - p_bar;
+                let dy = y - y_bar;
+                lpp_d += dp * dp;
+                lpy_d += dp * dy;
+
+                let dpc = p - pc_bar;
+                let dcc = c - cc_bar;
+                let ydpc = y * dpc;
+                lpp_c += ydpc * dpc;
+                lpc_c += ydpc * dcc;
+                lcc_c += y * dcc * dcc;
+            }
+            neumaier_push(&mut spp_d, &mut spp_d_c, lpp_d);
+            neumaier_push(&mut spy_d, &mut spy_d_c, lpy_d);
+            neumaier_push(&mut spp_c, &mut spp_c_comp, lpp_c);
+            neumaier_push(&mut spc_c, &mut spc_c_comp, lpc_c);
+            neumaier_push(&mut scc_c, &mut scc_c_comp, lcc_c);
+        }
+    }
+
+    let spp_d = spp_d + spp_d_c;
+    let spy_d = spy_d + spy_d_c;
+    let szz_d = szz_d + szz_d_c;
+    let szp_d = szp_d + szp_d_c;
+    let szy_d = szy_d + szy_d_c;
+    let spp_c = spp_c + spp_c_comp;
+    let spc_c = spc_c + spc_c_comp;
+    let scc_c = scc_c + scc_c_comp;
+    let szz_c = szz_c + szz_c_comp;
+    let szp_c = szp_c + szp_c_comp;
+    let szc_c = szc_c + szc_c_comp;
+    let tss_d = n_f * y_bar * (1.0 - y_bar);
+
+    let (beta_d, alpha_d, beta_c, alpha_c, pi1_d, pi1_c, s_pp_hat_d, s_pp_hat_c) =
+        if z_opt.is_some() {
+            if szz_d <= 1e-24
+                || spp_d <= 1e-24
+                || szz_c <= 1e-24
+                || spp_c <= 1e-24
+                || szp_d * szp_d <= 1e-18 * szz_d * spp_d
+                || szp_c * szp_c <= 1e-18 * szz_c * spp_c
+            {
+                return Ok(None);
+            }
+            let bd = szy_d / szp_d;
+            let ad = y_bar - bd * p_bar;
+            let bc = szc_c / szp_c;
+            let ac = cc_bar - bc * pc_bar;
+            let pi_d = szp_d / szz_d;
+            let pi_c = szp_c / szz_c;
+            let sp_hat_d = (szp_d * szp_d) / szz_d;
+            let sp_hat_c = (szp_c * szp_c) / szz_c;
+            (bd, ad, bc, ac, pi_d, pi_c, sp_hat_d, sp_hat_c)
+        } else {
+            if spp_d <= 1e-24 || spp_c <= 1e-24 {
+                return Ok(None);
+            }
+            let bd = spy_d / spp_d;
+            let ad = y_bar - bd * p_bar;
+            let bc = spc_c / spp_c;
+            let ac = cc_bar - bc * pc_bar;
+            (bd, ad, bc, ac, 1.0, 1.0, spp_d, spp_c)
+        };
+
+    if !alpha_d.is_finite()
+        || !beta_d.is_finite()
+        || !alpha_c.is_finite()
+        || !beta_c.is_finite()
+        || s_pp_hat_d <= 1e-24
+        || s_pp_hat_c <= 1e-24
+    {
+        return Ok(None);
+    }
+
+    // Pass 3: branchless 64-row panel-compensated residuals, R^2, first-stage F, and HC1 meat.
+    let c_d_scale = (n_f / (n_f - 2.0)).sqrt();
+    let c_c_scale = (ne_f / (ne_f - 2.0)).sqrt();
+    let scale_u = n_f / (n_f - 2.0);
+
+    let (mut rss_d, mut rss_d_comp) = (0.0_f64, 0.0_f64);
+    let (mut rss_c, mut rss_c_comp) = (0.0_f64, 0.0_f64);
+    let (mut rss_u, mut rss_u_comp) = (0.0_f64, 0.0_f64);
+    let (mut mu11, mut mu11_comp) = (0.0_f64, 0.0_f64);
+
+    let (mut m00, mut m01, mut m02, mut m03, mut m11) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut m12, mut m13, mut m22, mut m23, mut m33) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut m00_c, mut m01_c, mut m02_c, mut m03_c, mut m11_c) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut m12_c, mut m13_c, mut m22_c, mut m23_c, mut m33_c) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+
+    if let Some(z_slice) = z_opt {
+        for r0 in (0..n).step_by(PANEL) {
+            let r_end = (r0 + PANEL).min(n);
+            let (mut lrd, mut lrc, mut lru, mut lmu) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut lm00, mut lm01, mut lm02, mut lm03, mut lm11) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut lm12, mut lm13, mut lm22, mut lm23, mut lm33) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for i in r0..r_end {
+                let p = price[i];
+                let z = z_slice[i];
+                let y = enrolled[i];
+                let c = cost[i].unwrap_or(0.0);
+                let dp = p - p_bar;
+                let dz = z - z_bar;
+                let ed = (y - y_bar) - beta_d * dp;
+                let ep = dp - pi1_d * dz;
+                let ep2 = ep * ep;
+                lrd += ed * ed;
+                lru += ep2;
+                lmu += scale_u * ep2 * dz * dz;
+
+                let ph_t = pi1_d * dz;
+                let psi0 = c_d_scale * ed;
+                let psi1 = psi0 * ph_t;
+                lm00 += psi0 * psi0;
+                lm01 += psi0 * psi1;
+                lm11 += psi1 * psi1;
+
+                let ec = (c - cc_bar) - beta_c * (p - pc_bar);
+                let yec = y * ec;
+                lrc += yec * ec;
+                let psi2 = c_c_scale * yec;
+                let psi3 = psi2 * (pi1_c * (z - zc_bar));
+                lm02 += psi0 * psi2;
+                lm03 += psi0 * psi3;
+                lm12 += psi1 * psi2;
+                lm13 += psi1 * psi3;
+                lm22 += psi2 * psi2;
+                lm23 += psi2 * psi3;
+                lm33 += psi3 * psi3;
+            }
+            neumaier_push(&mut rss_d, &mut rss_d_comp, lrd);
+            neumaier_push(&mut rss_c, &mut rss_c_comp, lrc);
+            neumaier_push(&mut rss_u, &mut rss_u_comp, lru);
+            neumaier_push(&mut mu11, &mut mu11_comp, lmu);
+            neumaier_push(&mut m00, &mut m00_c, lm00);
+            neumaier_push(&mut m01, &mut m01_c, lm01);
+            neumaier_push(&mut m02, &mut m02_c, lm02);
+            neumaier_push(&mut m03, &mut m03_c, lm03);
+            neumaier_push(&mut m11, &mut m11_c, lm11);
+            neumaier_push(&mut m12, &mut m12_c, lm12);
+            neumaier_push(&mut m13, &mut m13_c, lm13);
+            neumaier_push(&mut m22, &mut m22_c, lm22);
+            neumaier_push(&mut m23, &mut m23_c, lm23);
+            neumaier_push(&mut m33, &mut m33_c, lm33);
+        }
+    } else {
+        for r0 in (0..n).step_by(PANEL) {
+            let r_end = (r0 + PANEL).min(n);
+            let (mut lrd, mut lrc) = (0.0_f64, 0.0_f64);
+            let (mut lm00, mut lm01, mut lm02, mut lm03, mut lm11) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut lm12, mut lm13, mut lm22, mut lm23, mut lm33) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for i in r0..r_end {
+                let p = price[i];
+                let y = enrolled[i];
+                let c = cost[i].unwrap_or(0.0);
+                let dp = p - p_bar;
+                let ed = (y - y_bar) - beta_d * dp;
+                lrd += ed * ed;
+                let psi0 = c_d_scale * ed;
+                let psi1 = psi0 * dp;
+                lm00 += psi0 * psi0;
+                lm01 += psi0 * psi1;
+                lm11 += psi1 * psi1;
+
+                let dpc = p - pc_bar;
+                let ec = (c - cc_bar) - beta_c * dpc;
+                let yec = y * ec;
+                lrc += yec * ec;
+                let psi2 = c_c_scale * yec;
+                let psi3 = psi2 * dpc;
+                lm02 += psi0 * psi2;
+                lm03 += psi0 * psi3;
+                lm12 += psi1 * psi2;
+                lm13 += psi1 * psi3;
+                lm22 += psi2 * psi2;
+                lm23 += psi2 * psi3;
+                lm33 += psi3 * psi3;
+            }
+            neumaier_push(&mut rss_d, &mut rss_d_comp, lrd);
+            neumaier_push(&mut rss_c, &mut rss_c_comp, lrc);
+            neumaier_push(&mut m00, &mut m00_c, lm00);
+            neumaier_push(&mut m01, &mut m01_c, lm01);
+            neumaier_push(&mut m02, &mut m02_c, lm02);
+            neumaier_push(&mut m03, &mut m03_c, lm03);
+            neumaier_push(&mut m11, &mut m11_c, lm11);
+            neumaier_push(&mut m12, &mut m12_c, lm12);
+            neumaier_push(&mut m13, &mut m13_c, lm13);
+            neumaier_push(&mut m22, &mut m22_c, lm22);
+            neumaier_push(&mut m23, &mut m23_c, lm23);
+            neumaier_push(&mut m33, &mut m33_c, lm33);
+        }
+    }
+
+    let rss_d = rss_d + rss_d_comp;
+    let rss_c_tot = rss_c + rss_c_comp;
+    let demand_r2 = if tss_d <= 1e-30 {
+        0.0
+    } else {
+        (1.0 - rss_d / tss_d).clamp(-1.0, 1.0)
+    };
+    let ac_r2 = if scc_c <= 1e-30 {
+        0.0
+    } else {
+        (1.0 - rss_c_tot / scc_c).clamp(-1.0, 1.0)
+    };
+
+    // Diagonal bread in centered coordinates -> exact vcov_tilde -> affine transform T * V_tilde * T^T.
+    let b0 = 1.0 / n_f;
+    let b1 = 1.0 / s_pp_hat_d;
+    let b2 = 1.0 / ne_f;
+    let b3 = 1.0 / s_pp_hat_c;
+
+    let vt = [
+        [
+            (m00 + m00_c) * b0 * b0,
+            (m01 + m01_c) * b0 * b1,
+            (m02 + m02_c) * b0 * b2,
+            (m03 + m03_c) * b0 * b3,
+        ],
+        [
+            (m01 + m01_c) * b1 * b0,
+            (m11 + m11_c) * b1 * b1,
+            (m12 + m12_c) * b1 * b2,
+            (m13 + m13_c) * b1 * b3,
+        ],
+        [
+            (m02 + m02_c) * b2 * b0,
+            (m12 + m12_c) * b2 * b1,
+            (m22 + m22_c) * b2 * b2,
+            (m23 + m23_c) * b2 * b3,
+        ],
+        [
+            (m03 + m03_c) * b3 * b0,
+            (m13 + m13_c) * b3 * b1,
+            (m23 + m23_c) * b3 * b2,
+            (m33 + m33_c) * b3 * b3,
+        ],
+    ];
+
+    // Affine Jacobian T maps centered (alpha_d_t, beta_d, alpha_c_t, beta_c) -> (alpha_d, beta_d, alpha_c, beta_c):
+    // alpha_d = alpha_d_t - p_bar * beta_d, alpha_c = alpha_c_t - pc_bar * beta_c.
+    let mut tv = [[0.0_f64; 4]; 4];
+    for j in 0..4 {
+        tv[0][j] = vt[0][j] - p_bar * vt[1][j];
+        tv[1][j] = vt[1][j];
+        tv[2][j] = vt[2][j] - pc_bar * vt[3][j];
+        tv[3][j] = vt[3][j];
+    }
+    let mut v_data = vec![0.0_f64; 16];
+    for a in 0..4 {
+        v_data[a * 4] = tv[a][0] - p_bar * tv[a][1];
+        v_data[a * 4 + 1] = tv[a][1];
+        v_data[a * 4 + 2] = tv[a][2] - pc_bar * tv[a][3];
+        v_data[a * 4 + 3] = tv[a][3];
+    }
+    // Enforce exact symmetry.
+    for a in 0..4 {
+        for b in (a + 1)..4 {
+            let avg = 0.5 * (v_data[a * 4 + b] + v_data[b * 4 + a]);
+            v_data[a * 4 + b] = avg;
+            v_data[b * 4 + a] = avg;
+        }
+    }
+    let joint_vcov = Matrix::from_vec(4, 4, v_data)?;
+
+    let (used_iv, first_stage_f, first_stage_robust_f, first_stage_p_value) = if z_opt.is_some() {
+        let rss_u_tot = rss_u + rss_u_comp;
+        let df_denom = n_f - 2.0;
+        let f_homosk = if rss_u_tot <= 1e-30 {
+            f64::INFINITY
+        } else {
+            (spp_d - rss_u_tot).max(0.0) / (rss_u_tot / df_denom)
+        };
+        let mu11_tot = mu11 + mu11_comp;
+        let f_robust = if mu11_tot <= 1e-30 {
+            f_homosk
+        } else {
+            ((szp_d * szp_d) / mu11_tot).max(0.0)
+        };
+        let p_val = if !f_robust.is_finite() {
+            0.0
+        } else {
+            f_sf(f_robust, 1.0, df_denom)?
+        };
+        (true, Some(f_homosk), Some(f_robust), Some(p_val))
+    } else {
+        (false, None, None, None)
+    };
+
+    let curves = EfcCurves {
+        demand_intercept: alpha_d,
+        demand_slope: beta_d,
+        demand_params: vec![alpha_d, beta_d],
+        ac_intercept: alpha_c,
+        ac_slope: beta_c,
+        ac_params: vec![alpha_c, beta_c],
+        price_mean: 0.0,
+        price_scale: 1.0,
+        demand_spec: DemandSpec::Linear,
+        cost_spec: AverageCostSpec::Linear,
+        admin_load: config.admin_load,
+    };
+    let outcomes = solve_curve_outcomes(&curves, config)?;
+
+    Ok(Some(EfcCoreFit {
+        curves,
+        joint_vcov,
+        outcomes,
+        used_iv,
+        first_stage_f,
+        first_stage_robust_f,
+        first_stage_p_value,
+        demand_r2,
+        ac_r2,
+    }))
+}
+
 /// Core point estimation (returns fitted curves, joint stacked sandwich vcov, outcomes, and IV/fit diagnostics).
 fn fit_efc_core(data: &EfcDataset, config: &EfcConfig) -> Result<EfcCoreFit> {
     let (n, n_enrolled) = data.validate()?;
+    fit_efc_core_validated(data, config, n, n_enrolled)
+}
 
-    let all_idx: Vec<usize> = (0..n).collect();
-    let enrolled_idx: Vec<usize> = (0..n).filter(|&i| data.enrolled[i] == 1.0).collect();
-    let enrolled_costs: Vec<f64> = enrolled_idx
-        .iter()
-        .map(|&i| data.cost[i].unwrap_or(0.0))
-        .collect();
+fn fit_efc_core_validated(
+    data: &EfcDataset,
+    config: &EfcConfig,
+    n: usize,
+    n_enrolled: usize,
+) -> Result<EfcCoreFit> {
+    if let Some(fast) = try_fit_efc_core_linear2(data, config, n, n_enrolled)? {
+        return Ok(fast);
+    }
 
-    let demeaned_cov_d = demean_covariates_at(&data.covariates, &all_idx)?;
+    let mut enrolled_idx = Vec::with_capacity(n_enrolled);
+    let mut enrolled_costs = Vec::with_capacity(n_enrolled);
+    for i in 0..n {
+        if data.enrolled[i] == 1.0 {
+            enrolled_idx.push(i);
+            enrolled_costs.push(data.cost[i].unwrap_or(0.0));
+        }
+    }
+
+    let demeaned_cov_d = demean_covariates_at(&data.covariates, None)?;
     let demeaned_cov_c = match config.covariate_centering {
         CovariateCentering::PopulationMean => demeaned_cov_d.clone(),
-        CovariateCentering::EnrolledMean => demean_covariates_at(&data.covariates, &enrolled_idx)?,
+        CovariateCentering::EnrolledMean => {
+            demean_covariates_at(&data.covariates, Some(&enrolled_idx))?
+        }
     };
 
     // Price centering/scaling only for polynomial specs (0.0 / 1.0 for uncentered linear/logit/probit/exp).
@@ -2020,7 +2745,7 @@ fn fit_efc_core(data: &EfcDataset, config: &EfcConfig) -> Result<EfcCoreFit> {
 
     let w_d = build_design_matrix(
         &data.price,
-        &all_idx,
+        None,
         d_poly_deg,
         price_mean,
         price_scale,
@@ -2028,7 +2753,7 @@ fn fit_efc_core(data: &EfcDataset, config: &EfcConfig) -> Result<EfcCoreFit> {
     )?;
     let w_c = build_design_matrix(
         &data.price,
-        &enrolled_idx,
+        Some(&enrolled_idx),
         c_poly_deg,
         price_mean,
         price_scale,
@@ -2036,23 +2761,37 @@ fn fit_efc_core(data: &EfcDataset, config: &EfcConfig) -> Result<EfcCoreFit> {
     )?;
 
     let used_iv = data.instruments.is_some();
-    let (first_stage_f, first_stage_robust_f, first_stage_p_value) = if let Some(ref z) =
-        data.instruments
-    {
-        let (f_h, f_r, pv) =
-            compute_first_stage_diagnostics(&data.price, z, &demeaned_cov_d, &data.cluster_ids)?;
-        (Some(f_h), Some(f_r), Some(pv))
+    // Build and QR-factor the full-sample instrument matrix Z_d once, reusing it for both
+    // first-stage diagnostics and demand 2SLS estimation.
+    let shared_z_d = if let Some(ref z) = data.instruments {
+        let z_d = build_instrument_matrix(z, None, &demeaned_cov_d)?;
+        let qr_z = z_d.qr()?;
+        Some((z_d, qr_z, z.cols()))
     } else {
-        (None, None, None)
+        None
     };
 
-    let fit_d = match (config.demand_spec, &data.instruments) {
+    let (first_stage_f, first_stage_robust_f, first_stage_p_value) =
+        if let Some((ref z_d, ref qr_z, l_excl)) = shared_z_d {
+            let (f_h, f_r, pv) = compute_first_stage_diagnostics_with_qr(
+                &data.price,
+                z_d,
+                qr_z,
+                l_excl,
+                &demeaned_cov_d,
+                &data.cluster_ids,
+            )?;
+            (Some(f_h), Some(f_r), Some(pv))
+        } else {
+            (None, None, None)
+        };
+
+    let fit_d = match (config.demand_spec, &shared_z_d) {
         (DemandSpec::Linear | DemandSpec::Polynomial { .. }, None) => {
             fit_ols_qr(&w_d, &data.enrolled)?
         }
-        (DemandSpec::Linear | DemandSpec::Polynomial { .. }, Some(z)) => {
-            let z_d = build_instrument_matrix(z, &all_idx, &demeaned_cov_d)?;
-            fit_2sls_qr(&w_d, &z_d, &data.enrolled)?
+        (DemandSpec::Linear | DemandSpec::Polynomial { .. }, Some((z_d, qr_z, _))) => {
+            fit_2sls_qr_with_qr(&w_d, qr_z, z_d.cols(), &data.enrolled)?
         }
         (DemandSpec::Logit, None) => fit_logit_mle(&w_d, &data.enrolled)?,
         (DemandSpec::Probit, None) => fit_probit_mle(&w_d, &data.enrolled)?,
@@ -2069,7 +2808,7 @@ fn fit_efc_core(data: &EfcDataset, config: &EfcConfig) -> Result<EfcCoreFit> {
             fit_ols_qr(&w_c, &enrolled_costs)?
         }
         (AverageCostSpec::Linear | AverageCostSpec::Polynomial { .. }, Some(z)) => {
-            let z_c = build_instrument_matrix(z, &enrolled_idx, &demeaned_cov_c)?;
+            let z_c = build_instrument_matrix(z, Some(&enrolled_idx), &demeaned_cov_c)?;
             fit_2sls_qr(&w_c, &z_c, &enrolled_costs)?
         }
         (AverageCostSpec::Exponential, None) => fit_exponential_ac_qmle(&w_c, &enrolled_costs)?,
@@ -2081,7 +2820,7 @@ fn fit_efc_core(data: &EfcDataset, config: &EfcConfig) -> Result<EfcCoreFit> {
                 ));
             }
             let log_costs: Vec<f64> = enrolled_costs.iter().map(|&c| c.ln()).collect();
-            let z_c = build_instrument_matrix(z, &enrolled_idx, &demeaned_cov_c)?;
+            let z_c = build_instrument_matrix(z, Some(&enrolled_idx), &demeaned_cov_c)?;
             fit_2sls_qr(&w_c, &z_c, &log_costs)?
         }
     };
@@ -2118,12 +2857,6 @@ fn fit_efc_core(data: &EfcDataset, config: &EfcConfig) -> Result<EfcCoreFit> {
     let k_c = fit_c.params.len();
     let k_tot = k_d + k_c;
 
-    // Map enrolled row index to its position in fit_c.scores.
-    let mut enrolled_pos = vec![None; n];
-    for (pos, &orig_idx) in enrolled_idx.iter().enumerate() {
-        enrolled_pos[orig_idx] = Some(pos);
-    }
-
     let c_d_scale = ((n as f64) / ((n - k_d) as f64)).sqrt();
     let c_c_scale = ((n_enrolled as f64) / ((n_enrolled - k_c) as f64)).sqrt();
 
@@ -2133,6 +2866,7 @@ fn fit_efc_core(data: &EfcDataset, config: &EfcConfig) -> Result<EfcCoreFit> {
     let meat_data = meat.as_mut_slice();
     if let Some(ref cids) = data.cluster_ids {
         let mut cluster_sums: HashMap<u64, Vec<f64>> = HashMap::new();
+        let mut enr_cursor = 0usize;
         for i in 0..n {
             let entry = cluster_sums
                 .entry(cids[i])
@@ -2141,11 +2875,12 @@ fn fit_efc_core(data: &EfcDataset, config: &EfcConfig) -> Result<EfcCoreFit> {
             for j in 0..k_d {
                 entry[j] += sd_row[j];
             }
-            if let Some(ep) = enrolled_pos[i] {
-                let sc_row = &sc_slice[ep * k_c..(ep + 1) * k_c];
+            if data.enrolled[i] == 1.0 {
+                let sc_row = &sc_slice[enr_cursor * k_c..(enr_cursor + 1) * k_c];
                 for j in 0..k_c {
                     entry[k_d + j] += sc_row[j];
                 }
+                enr_cursor += 1;
             }
         }
         let g = cluster_sums.len();
@@ -2173,26 +2908,30 @@ fn fit_efc_core(data: &EfcDataset, config: &EfcConfig) -> Result<EfcCoreFit> {
         }
     } else {
         let mut psi = vec![0.0; k_tot];
-        for (i, &enr_pos) in enrolled_pos.iter().enumerate() {
+        let mut enr_cursor = 0usize;
+        for i in 0..n {
             let sd_row = &sd_slice[i * k_d..(i + 1) * k_d];
             for j in 0..k_d {
                 psi[j] = c_d_scale * sd_row[j];
             }
-            if let Some(ep) = enr_pos {
-                let sc_row = &sc_slice[ep * k_c..(ep + 1) * k_c];
+            if data.enrolled[i] == 1.0 {
+                let sc_row = &sc_slice[enr_cursor * k_c..(enr_cursor + 1) * k_c];
                 for j in 0..k_c {
                     psi[k_d + j] = c_c_scale * sc_row[j];
                 }
-            } else {
-                psi[k_d..k_tot].fill(0.0);
-            }
-            for a in 0..k_tot {
-                let pa = psi[a];
-                if pa == 0.0 {
-                    continue;
+                enr_cursor += 1;
+                for a in 0..k_tot {
+                    let pa = psi[a];
+                    for b in a..k_tot {
+                        meat_data[a * k_tot + b] += pa * psi[b];
+                    }
                 }
-                for b in a..k_tot {
-                    meat_data[a * k_tot + b] += pa * psi[b];
+            } else {
+                for a in 0..k_d {
+                    let pa = psi[a];
+                    for b in a..k_d {
+                        meat_data[a * k_tot + b] += pa * psi[b];
+                    }
                 }
             }
         }
@@ -2547,111 +3286,442 @@ impl EfcBootWorkspace {
     }
 }
 
-/// Fast 4x-unrolled two-pass centered single-instrument 2SLS (Wald/IV) for Linear-Linear EFC
-/// without covariates. Algebraically identical to Householder QR 2SLS to machine precision
-/// with zero heap allocations.
-fn fit_efc_linear_iv_fast(
-    enrolled: &[f64],
-    price: &[f64],
-    cost_flat: &[f64],
-    z_flat: &[f64],
-    indices: &[usize],
+/// Structure-of-arrays pre-centered observations for L2-resident multiplicity-histogram
+/// Linear-Linear 2SLS bootstrap replicates (sequential AVX2-friendly sweep).
+struct PackedIvSoA {
+    dp: Vec<f64>,
+    dz: Vec<f64>,
+    y: Vec<f64>,
+    dc: Vec<f64>,
+    p0: f64,
+    c0_enr: f64,
+}
+
+impl PackedIvSoA {
+    fn build(enrolled: &[f64], price: &[f64], cost_flat: &[f64], z_flat: &[f64]) -> Self {
+        let n = enrolled.len();
+        let p0 = neumaier_sum(price) / (n as f64);
+        let z0 = neumaier_sum(z_flat) / (n as f64);
+        let mut c_sum = 0.0_f64;
+        let mut c_comp = 0.0_f64;
+        let mut n_enr = 0usize;
+        for i in 0..n {
+            if enrolled[i] == 1.0 {
+                neumaier_push(&mut c_sum, &mut c_comp, cost_flat[i]);
+                n_enr += 1;
+            }
+        }
+        let c0_enr = if n_enr > 0 {
+            (c_sum + c_comp) / (n_enr as f64)
+        } else {
+            0.0
+        };
+        let mut dp = Vec::with_capacity(n);
+        let mut dz = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut dc = Vec::with_capacity(n);
+        for i in 0..n {
+            let yi = enrolled[i];
+            dp.push(price[i] - p0);
+            dz.push(z_flat[i] - z0);
+            y.push(yi);
+            dc.push(if yi == 1.0 {
+                cost_flat[i] - c0_enr
+            } else {
+                0.0
+            });
+        }
+        Self {
+            dp,
+            dz,
+            y,
+            dc,
+            p0,
+            c0_enr,
+        }
+    }
+}
+
+/// Structure-of-arrays pre-centered observations for L2-resident multiplicity-histogram
+/// Linear-Linear OLS bootstrap replicates (sequential AVX2-friendly sweep).
+struct PackedOlsSoA {
+    dp: Vec<f64>,
+    y: Vec<f64>,
+    dc: Vec<f64>,
+    p0: f64,
+    c0_enr: f64,
+}
+
+impl PackedOlsSoA {
+    fn build(enrolled: &[f64], price: &[f64], cost_flat: &[f64]) -> Self {
+        let n = enrolled.len();
+        let p0 = neumaier_sum(price) / (n as f64);
+        let mut c_sum = 0.0_f64;
+        let mut c_comp = 0.0_f64;
+        let mut n_enr = 0usize;
+        for i in 0..n {
+            if enrolled[i] == 1.0 {
+                neumaier_push(&mut c_sum, &mut c_comp, cost_flat[i]);
+                n_enr += 1;
+            }
+        }
+        let c0_enr = if n_enr > 0 {
+            (c_sum + c_comp) / (n_enr as f64)
+        } else {
+            0.0
+        };
+        let mut dp = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut dc = Vec::with_capacity(n);
+        for i in 0..n {
+            let yi = enrolled[i];
+            dp.push(price[i] - p0);
+            y.push(yi);
+            dc.push(if yi == 1.0 {
+                cost_flat[i] - c0_enr
+            } else {
+                0.0
+            });
+        }
+        Self {
+            dp,
+            y,
+            dc,
+            p0,
+            c0_enr,
+        }
+    }
+}
+
+/// Exact-draw L2-resident multiplicity-histogram Linear-Linear 2SLS bootstrap replicate.
+///
+/// Draws the exact same `m` indices as `fit_efc_linear_iv_stream` into a compact `u8`
+/// histogram (`100 KiB` for `N = 100,000`, fitting inside per-core L2 cache), then sweeps
+/// the pre-centered SoA arrays sequentially with 4x-unrolled auto-vectorizable accumulators.
+fn fit_efc_linear_iv_hist(
+    soa: &PackedIvSoA,
+    sampler: &FastUniformRange,
+    rng: &mut Rng,
+    weights: &mut [u8],
+    overflow: &mut Vec<usize>,
     config: &EfcConfig,
 ) -> Result<[f64; 7]> {
-    let m = indices.len();
+    let m = soa.dp.len();
     if m < 4 {
         return Err(EinavselError::insufficient_data("efc::boot_iv_fast", 4, m));
     }
-
-    // Pass 1: means of p, y, z over all m rows and p, c, z over enrolled rows.
+    overflow.clear();
     let m4 = m & !3;
-    let (mut sp0, mut sp1, mut sp2, mut sp3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut sy0, mut sy1, mut sy2, mut sy3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut sz0, mut sz1, mut sz2, mut sz3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let mut sum_p_c = 0.0_f64;
-    let mut sum_c_c = 0.0_f64;
-    let mut sum_z_c = 0.0_f64;
-    let mut n_enr = 0usize;
-
-    let mut i = 0usize;
-    while i < m4 {
-        let i0 = indices[i];
-        let i1 = indices[i + 1];
-        let i2 = indices[i + 2];
-        let i3 = indices[i + 3];
-
-        let p0 = price[i0];
-        let p1 = price[i1];
-        let p2 = price[i2];
-        let p3 = price[i3];
-        let y0 = enrolled[i0];
-        let y1 = enrolled[i1];
-        let y2 = enrolled[i2];
-        let y3 = enrolled[i3];
-        let z0 = z_flat[i0];
-        let z1 = z_flat[i1];
-        let z2 = z_flat[i2];
-        let z3 = z_flat[i3];
-
-        sp0 += p0;
-        sp1 += p1;
-        sp2 += p2;
-        sp3 += p3;
-        sy0 += y0;
-        sy1 += y1;
-        sy2 += y2;
-        sy3 += y3;
-        sz0 += z0;
-        sz1 += z1;
-        sz2 += z2;
-        sz3 += z3;
-
-        if y0 == 1.0 {
-            n_enr += 1;
-            sum_p_c += p0;
-            sum_c_c += cost_flat[i0];
-            sum_z_c += z0;
+    let mut k = 0usize;
+    while k < m4 {
+        let i0 = sampler.sample(rng);
+        let i1 = sampler.sample(rng);
+        let i2 = sampler.sample(rng);
+        let i3 = sampler.sample(rng);
+        let w0 = weights[i0];
+        if w0 == u8::MAX {
+            overflow.push(i0);
+        } else {
+            weights[i0] = w0 + 1;
         }
-        if y1 == 1.0 {
-            n_enr += 1;
-            sum_p_c += p1;
-            sum_c_c += cost_flat[i1];
-            sum_z_c += z1;
+        let w1 = weights[i1];
+        if w1 == u8::MAX {
+            overflow.push(i1);
+        } else {
+            weights[i1] = w1 + 1;
         }
-        if y2 == 1.0 {
-            n_enr += 1;
-            sum_p_c += p2;
-            sum_c_c += cost_flat[i2];
-            sum_z_c += z2;
+        let w2 = weights[i2];
+        if w2 == u8::MAX {
+            overflow.push(i2);
+        } else {
+            weights[i2] = w2 + 1;
         }
-        if y3 == 1.0 {
-            n_enr += 1;
-            sum_p_c += p3;
-            sum_c_c += cost_flat[i3];
-            sum_z_c += z3;
+        let w3 = weights[i3];
+        if w3 == u8::MAX {
+            overflow.push(i3);
+        } else {
+            weights[i3] = w3 + 1;
         }
-        i += 4;
+        k += 4;
     }
-    let mut sum_p_d = (sp0 + sp1) + (sp2 + sp3);
-    let mut sum_y_d = (sy0 + sy1) + (sy2 + sy3);
-    let mut sum_z_d = (sz0 + sz1) + (sz2 + sz3);
-    while i < m {
-        let idx = indices[i];
-        let p = price[idx];
-        let y = enrolled[idx];
-        let z = z_flat[idx];
-        sum_p_d += p;
-        sum_y_d += y;
-        sum_z_d += z;
-        if y == 1.0 {
-            n_enr += 1;
-            sum_p_c += p;
-            sum_c_c += cost_flat[idx];
-            sum_z_c += z;
+    while k < m {
+        let idx = sampler.sample(rng);
+        let w = weights[idx];
+        if w == u8::MAX {
+            overflow.push(idx);
+        } else {
+            weights[idx] = w + 1;
         }
-        i += 1;
+        k += 1;
     }
 
+    let (mut sp, mut sz, mut sy) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut zp, mut zy) = (0.0_f64, 0.0_f64);
+    let (mut spc, mut scc) = (0.0_f64, 0.0_f64);
+    let (mut zpc, mut zcc) = (0.0_f64, 0.0_f64);
+
+    let dp_s = &soa.dp[..m];
+    let dz_s = &soa.dz[..m];
+    let y_s = &soa.y[..m];
+    let dc_s = &soa.dc[..m];
+    let w_s = &mut weights[..m];
+
+    // Bounds-check-free contiguous slice sweep (AVX2/NEON auto-vectorizable).
+    for i in 0..m {
+        let wi = w_s[i] as f64;
+        w_s[i] = 0;
+        let dp = dp_s[i];
+        let dz = dz_s[i];
+        let y = y_s[i];
+        let dc = dc_s[i];
+        let wy = wi * y;
+        let zp_v = dz * dp;
+        sp += wi * dp;
+        sz += wi * dz;
+        sy += wy;
+        zp += wi * zp_v;
+        zy += wy * dz;
+        spc += wy * dp;
+        scc += wi * dc;
+        zpc += wy * zp_v;
+        zcc += wi * dz * dc;
+    }
+    for &idx in overflow.iter() {
+        let dp = dp_s[idx];
+        let dz = dz_s[idx];
+        let y = y_s[idx];
+        let dc = dc_s[idx];
+        let zp_v = dz * dp;
+        sp += dp;
+        sz += dz;
+        sy += y;
+        zp += zp_v;
+        zy += y * dz;
+        spc += y * dp;
+        scc += dc;
+        zpc += y * zp_v;
+        zcc += dz * dc;
+    }
+
+    finalize_packed_iv(
+        m, sy, soa.p0, soa.c0_enr, sp, sz, zp, zy, spc, zy, scc, zpc, zcc, config,
+    )
+}
+
+/// Exact-draw L2-resident multiplicity-histogram Linear-Linear OLS bootstrap replicate.
+fn fit_efc_linear_ols_hist(
+    soa: &PackedOlsSoA,
+    sampler: &FastUniformRange,
+    rng: &mut Rng,
+    weights: &mut [u8],
+    overflow: &mut Vec<usize>,
+    config: &EfcConfig,
+) -> Result<[f64; 7]> {
+    let m = soa.dp.len();
+    if m < 4 {
+        return Err(EinavselError::insufficient_data("efc::boot_fast", 4, m));
+    }
+    overflow.clear();
+    let m4 = m & !3;
+    let mut k = 0usize;
+    while k < m4 {
+        let i0 = sampler.sample(rng);
+        let i1 = sampler.sample(rng);
+        let i2 = sampler.sample(rng);
+        let i3 = sampler.sample(rng);
+        let w0 = weights[i0];
+        if w0 == u8::MAX {
+            overflow.push(i0);
+        } else {
+            weights[i0] = w0 + 1;
+        }
+        let w1 = weights[i1];
+        if w1 == u8::MAX {
+            overflow.push(i1);
+        } else {
+            weights[i1] = w1 + 1;
+        }
+        let w2 = weights[i2];
+        if w2 == u8::MAX {
+            overflow.push(i2);
+        } else {
+            weights[i2] = w2 + 1;
+        }
+        let w3 = weights[i3];
+        if w3 == u8::MAX {
+            overflow.push(i3);
+        } else {
+            weights[i3] = w3 + 1;
+        }
+        k += 4;
+    }
+    while k < m {
+        let idx = sampler.sample(rng);
+        let w = weights[idx];
+        if w == u8::MAX {
+            overflow.push(idx);
+        } else {
+            weights[idx] = w + 1;
+        }
+        k += 1;
+    }
+
+    let (mut sp, mut sy) = (0.0_f64, 0.0_f64);
+    let (mut pp, mut py) = (0.0_f64, 0.0_f64);
+    let (mut scc, mut ppc, mut pcc) = (0.0_f64, 0.0_f64, 0.0_f64);
+
+    let dp_s = &soa.dp[..m];
+    let y_s = &soa.y[..m];
+    let dc_s = &soa.dc[..m];
+    let w_s = &mut weights[..m];
+
+    for i in 0..m {
+        let wi = w_s[i] as f64;
+        w_s[i] = 0;
+        let dp = dp_s[i];
+        let y = y_s[i];
+        let dc = dc_s[i];
+        let wy = wi * y;
+        let pp_v = dp * dp;
+        sp += wi * dp;
+        sy += wy;
+        pp += wi * pp_v;
+        py += wy * dp;
+        scc += wi * dc;
+        ppc += wy * pp_v;
+        pcc += wi * dp * dc;
+    }
+    for &idx in overflow.iter() {
+        let dp = dp_s[idx];
+        let y = y_s[idx];
+        let dc = dc_s[idx];
+        let pp_v = dp * dp;
+        sp += dp;
+        sy += y;
+        pp += pp_v;
+        py += y * dp;
+        scc += dc;
+        ppc += y * pp_v;
+        pcc += dp * dc;
+    }
+
+    finalize_packed_ols(m, sy, soa.p0, soa.c0_enr, sp, pp, py, scc, ppc, pcc, config)
+}
+
+/// Cache-line-packed (32-byte) pre-centered observation row for single-pass branchless
+/// Linear-Linear single-instrument 2SLS bootstrap replicates.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EfcIvRow {
+    dp: f64,
+    dz: f64,
+    y: f64,
+    dc: f64,
+}
+
+/// Cache-line-packed (24-byte) pre-centered observation row for single-pass branchless
+/// Linear-Linear OLS bootstrap replicates.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EfcOlsRow {
+    dp: f64,
+    y: f64,
+    dc: f64,
+}
+
+struct PackedIvData {
+    rows: Vec<EfcIvRow>,
+    p0: f64,
+    c0_enr: f64,
+}
+
+impl PackedIvData {
+    fn build(enrolled: &[f64], price: &[f64], cost_flat: &[f64], z_flat: &[f64]) -> Self {
+        let n = enrolled.len();
+        let p0 = neumaier_sum(price) / (n as f64);
+        let z0 = neumaier_sum(z_flat) / (n as f64);
+        let mut c_sum = 0.0_f64;
+        let mut n_enr = 0usize;
+        for i in 0..n {
+            if enrolled[i] == 1.0 {
+                c_sum += cost_flat[i];
+                n_enr += 1;
+            }
+        }
+        let c0_enr = if n_enr > 0 {
+            c_sum / (n_enr as f64)
+        } else {
+            0.0
+        };
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let y = enrolled[i];
+            rows.push(EfcIvRow {
+                dp: price[i] - p0,
+                dz: z_flat[i] - z0,
+                y,
+                dc: if y == 1.0 { cost_flat[i] - c0_enr } else { 0.0 },
+            });
+        }
+        Self { rows, p0, c0_enr }
+    }
+}
+
+struct PackedOlsData {
+    rows: Vec<EfcOlsRow>,
+    p0: f64,
+    c0_enr: f64,
+}
+
+impl PackedOlsData {
+    fn build(enrolled: &[f64], price: &[f64], cost_flat: &[f64]) -> Self {
+        let n = enrolled.len();
+        let p0 = neumaier_sum(price) / (n as f64);
+        let mut c_sum = 0.0_f64;
+        let mut n_enr = 0usize;
+        for i in 0..n {
+            if enrolled[i] == 1.0 {
+                c_sum += cost_flat[i];
+                n_enr += 1;
+            }
+        }
+        let c0_enr = if n_enr > 0 {
+            c_sum / (n_enr as f64)
+        } else {
+            0.0
+        };
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let y = enrolled[i];
+            rows.push(EfcOlsRow {
+                dp: price[i] - p0,
+                y,
+                dc: if y == 1.0 { cost_flat[i] - c0_enr } else { 0.0 },
+            });
+        }
+        Self { rows, p0, c0_enr }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn finalize_packed_iv(
+    m: usize,
+    n_enr_f: f64,
+    p0: f64,
+    c0_enr: f64,
+    sum_dp_d: f64,
+    sum_dz_d: f64,
+    sum_dzp_d: f64,
+    sum_dzy_d: f64,
+    sum_dp_c: f64,
+    sum_dz_c: f64,
+    sum_dc_c: f64,
+    sum_dzp_c: f64,
+    sum_dzc_c: f64,
+    config: &EfcConfig,
+) -> Result<[f64; 7]> {
+    let n_enr = n_enr_f as usize;
     if n_enr < 3 || n_enr == m {
         return Err(EinavselError::insufficient_data(
             "efc::boot_iv_fast enrolled",
@@ -2659,95 +3729,23 @@ fn fit_efc_linear_iv_fast(
             n_enr,
         ));
     }
+    let m_f = m as f64;
+    let inv_m = 1.0 / m_f;
+    let inv_e = 1.0 / n_enr_f;
 
-    let inv_m = 1.0 / (m as f64);
-    let inv_e = 1.0 / (n_enr as f64);
-    let mean_p_d = sum_p_d * inv_m;
-    let mean_y_d = sum_y_d * inv_m;
-    let mean_z_d = sum_z_d * inv_m;
-    let mean_p_c = sum_p_c * inv_e;
-    let mean_c_c = sum_c_c * inv_e;
-    let mean_z_c = sum_z_c * inv_e;
+    let mean_dp_d = sum_dp_d * inv_m;
+    let mean_y_d = n_enr_f * inv_m;
+    let mean_dz_d = sum_dz_d * inv_m;
 
-    // Pass 2: 4x-unrolled centered IV cross-products Cov(z, p), Cov(z, y), Cov_e(z, p), Cov_e(z, c).
-    let (mut zp0, mut zp1, mut zp2, mut zp3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut zy0, mut zy1, mut zy2, mut zy3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let mut szp_c = 0.0_f64;
-    let mut szc_c = 0.0_f64;
+    let szp_d = sum_dzp_d - m_f * mean_dz_d * mean_dp_d;
+    let szy_d = sum_dzy_d - m_f * mean_dz_d * mean_y_d;
 
-    i = 0;
-    while i < m4 {
-        let i0 = indices[i];
-        let i1 = indices[i + 1];
-        let i2 = indices[i + 2];
-        let i3 = indices[i + 3];
+    let mean_dp_c = sum_dp_c * inv_e;
+    let mean_dz_c = sum_dz_c * inv_e;
+    let mean_dc_c = sum_dc_c * inv_e;
 
-        let p0 = price[i0];
-        let p1 = price[i1];
-        let p2 = price[i2];
-        let p3 = price[i3];
-        let y0 = enrolled[i0];
-        let y1 = enrolled[i1];
-        let y2 = enrolled[i2];
-        let y3 = enrolled[i3];
-        let z0 = z_flat[i0];
-        let z1 = z_flat[i1];
-        let z2 = z_flat[i2];
-        let z3 = z_flat[i3];
-
-        let dz0 = z0 - mean_z_d;
-        let dz1 = z1 - mean_z_d;
-        let dz2 = z2 - mean_z_d;
-        let dz3 = z3 - mean_z_d;
-
-        zp0 += dz0 * (p0 - mean_p_d);
-        zp1 += dz1 * (p1 - mean_p_d);
-        zp2 += dz2 * (p2 - mean_p_d);
-        zp3 += dz3 * (p3 - mean_p_d);
-        zy0 += dz0 * (y0 - mean_y_d);
-        zy1 += dz1 * (y1 - mean_y_d);
-        zy2 += dz2 * (y2 - mean_y_d);
-        zy3 += dz3 * (y3 - mean_y_d);
-
-        if y0 == 1.0 {
-            let dzc = z0 - mean_z_c;
-            szp_c += dzc * (p0 - mean_p_c);
-            szc_c += dzc * (cost_flat[i0] - mean_c_c);
-        }
-        if y1 == 1.0 {
-            let dzc = z1 - mean_z_c;
-            szp_c += dzc * (p1 - mean_p_c);
-            szc_c += dzc * (cost_flat[i1] - mean_c_c);
-        }
-        if y2 == 1.0 {
-            let dzc = z2 - mean_z_c;
-            szp_c += dzc * (p2 - mean_p_c);
-            szc_c += dzc * (cost_flat[i2] - mean_c_c);
-        }
-        if y3 == 1.0 {
-            let dzc = z3 - mean_z_c;
-            szp_c += dzc * (p3 - mean_p_c);
-            szc_c += dzc * (cost_flat[i3] - mean_c_c);
-        }
-        i += 4;
-    }
-    let mut szp_d = (zp0 + zp1) + (zp2 + zp3);
-    let mut szy_d = (zy0 + zy1) + (zy2 + zy3);
-    while i < m {
-        let idx = indices[i];
-        let p = price[idx];
-        let y = enrolled[idx];
-        let z = z_flat[idx];
-        let dz = z - mean_z_d;
-        szp_d += dz * (p - mean_p_d);
-        szy_d += dz * (y - mean_y_d);
-        if y == 1.0 {
-            let dzc = z - mean_z_c;
-            szp_c += dzc * (p - mean_p_c);
-            szc_c += dzc * (cost_flat[idx] - mean_c_c);
-        }
-        i += 1;
-    }
+    let szp_c = sum_dzp_c - n_enr_f * mean_dz_c * mean_dp_c;
+    let szc_c = sum_dzc_c - n_enr_f * mean_dz_c * mean_dc_c;
 
     if szp_d.abs() <= 1e-24 || szp_c.abs() <= 1e-24 {
         return Err(EinavselError::singular(
@@ -2757,9 +3755,9 @@ fn fit_efc_linear_iv_fast(
     }
 
     let beta_d = szy_d / szp_d;
-    let alpha_d = mean_y_d - beta_d * mean_p_d;
+    let alpha_d = mean_y_d - beta_d * (p0 + mean_dp_d);
     let beta_c = szc_c / szp_c;
-    let alpha_c = mean_c_c - beta_c * mean_p_c;
+    let alpha_c = (c0_enr + mean_dc_c) - beta_c * (p0 + mean_dp_c);
 
     let (p_eq, q_eq, p_eff, q_eff, dw, s_opt, _, _, _) =
         solve_linear_efc_welfare(alpha_d, beta_d, alpha_c, beta_c, config.admin_load, 0.0)?;
@@ -2767,88 +3765,223 @@ fn fit_efc_linear_iv_fast(
     Ok([beta_c, p_eq, q_eq, p_eff, q_eff, dw, s_opt])
 }
 
-/// Fast 4x-unrolled two-pass centered OLS for Linear-Linear EFC without covariates or IV.
-/// Algebraically identical to Householder QR to machine precision with zero heap allocations.
-fn fit_efc_linear_ols_fast(
-    enrolled: &[f64],
-    price: &[f64],
-    cost_flat: &[f64],
-    indices: &[usize],
+/// Zero-allocation, single-pass, branchless 4x-unrolled Linear-Linear 2SLS bootstrap
+/// streaming directly from `FastUniformRange` (no index buffer, 1 cache-line fetch per draw).
+fn fit_efc_linear_iv_stream(
+    packed: &PackedIvData,
+    sampler: &FastUniformRange,
+    rng: &mut Rng,
     config: &EfcConfig,
 ) -> Result<[f64; 7]> {
-    let m = indices.len();
+    let rows = &packed.rows;
+    let m = rows.len();
     if m < 4 {
-        return Err(EinavselError::insufficient_data("efc::boot_fast", 4, m));
+        return Err(EinavselError::insufficient_data("efc::boot_iv_fast", 4, m));
     }
 
-    // Pass 1: means for demand (all m rows) and average cost (enrolled subset).
-    let m4 = m & !3;
-    let (mut sp0, mut sp1, mut sp2, mut sp3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut sy0, mut sy1, mut sy2, mut sy3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let mut sum_p_c = 0.0_f64;
-    let mut sum_c_c = 0.0_f64;
-    let mut n_enr = 0usize;
+    let (mut sp0, mut sp1) = (0.0_f64, 0.0_f64);
+    let (mut sz0, mut sz1) = (0.0_f64, 0.0_f64);
+    let (mut sy0, mut sy1) = (0.0_f64, 0.0_f64);
+    let (mut zp0, mut zp1) = (0.0_f64, 0.0_f64);
+    let (mut zy0, mut zy1) = (0.0_f64, 0.0_f64);
+    let (mut spc0, mut spc1) = (0.0_f64, 0.0_f64);
+    let (mut szc0, mut szc1) = (0.0_f64, 0.0_f64);
+    let (mut scc0, mut scc1) = (0.0_f64, 0.0_f64);
+    let (mut zpc0, mut zpc1) = (0.0_f64, 0.0_f64);
+    let (mut zcc0, mut zcc1) = (0.0_f64, 0.0_f64);
 
+    let m4 = m & !3;
     let mut i = 0usize;
     while i < m4 {
-        let i0 = indices[i];
-        let i1 = indices[i + 1];
-        let i2 = indices[i + 2];
-        let i3 = indices[i + 3];
-        let p0 = price[i0];
-        let p1 = price[i1];
-        let p2 = price[i2];
-        let p3 = price[i3];
-        let y0 = enrolled[i0];
-        let y1 = enrolled[i1];
-        let y2 = enrolled[i2];
-        let y3 = enrolled[i3];
-        sp0 += p0;
-        sp1 += p1;
-        sp2 += p2;
-        sp3 += p3;
-        sy0 += y0;
-        sy1 += y1;
-        sy2 += y2;
-        sy3 += y3;
-        if y0 == 1.0 {
-            n_enr += 1;
-            sum_p_c += p0;
-            sum_c_c += cost_flat[i0];
-        }
-        if y1 == 1.0 {
-            n_enr += 1;
-            sum_p_c += p1;
-            sum_c_c += cost_flat[i1];
-        }
-        if y2 == 1.0 {
-            n_enr += 1;
-            sum_p_c += p2;
-            sum_c_c += cost_flat[i2];
-        }
-        if y3 == 1.0 {
-            n_enr += 1;
-            sum_p_c += p3;
-            sum_c_c += cost_flat[i3];
-        }
+        let r0 = rows[sampler.sample(rng)];
+        let r1 = rows[sampler.sample(rng)];
+        let r2 = rows[sampler.sample(rng)];
+        let r3 = rows[sampler.sample(rng)];
+
+        sp0 += r0.dp + r2.dp;
+        sp1 += r1.dp + r3.dp;
+        sz0 += r0.dz + r2.dz;
+        sz1 += r1.dz + r3.dz;
+        sy0 += r0.y + r2.y;
+        sy1 += r1.y + r3.y;
+
+        let zp_a = r0.dz * r0.dp;
+        let zp_b = r1.dz * r1.dp;
+        let zp_c = r2.dz * r2.dp;
+        let zp_d = r3.dz * r3.dp;
+        zp0 += zp_a + zp_c;
+        zp1 += zp_b + zp_d;
+
+        let zy_a = r0.dz * r0.y;
+        let zy_b = r1.dz * r1.y;
+        let zy_c = r2.dz * r2.y;
+        let zy_d = r3.dz * r3.y;
+        zy0 += zy_a + zy_c;
+        zy1 += zy_b + zy_d;
+
+        spc0 += r0.y * r0.dp + r2.y * r2.dp;
+        spc1 += r1.y * r1.dp + r3.y * r3.dp;
+        szc0 += zy_a + zy_c;
+        szc1 += zy_b + zy_d;
+        scc0 += r0.dc + r2.dc;
+        scc1 += r1.dc + r3.dc;
+        zpc0 += r0.y * zp_a + r2.y * zp_c;
+        zpc1 += r1.y * zp_b + r3.y * zp_d;
+        zcc0 += r0.dz * r0.dc + r2.dz * r2.dc;
+        zcc1 += r1.dz * r1.dc + r3.dz * r3.dc;
         i += 4;
     }
-    let mut sum_p_d = (sp0 + sp1) + (sp2 + sp3);
-    let mut sum_y_d = (sy0 + sy1) + (sy2 + sy3);
     while i < m {
-        let idx = indices[i];
-        let p = price[idx];
-        let y = enrolled[idx];
-        sum_p_d += p;
-        sum_y_d += y;
-        if y == 1.0 {
-            n_enr += 1;
-            sum_p_c += p;
-            sum_c_c += cost_flat[idx];
-        }
+        let r = rows[sampler.sample(rng)];
+        sp0 += r.dp;
+        sz0 += r.dz;
+        sy0 += r.y;
+        let zp = r.dz * r.dp;
+        let zy = r.dz * r.y;
+        zp0 += zp;
+        zy0 += zy;
+        spc0 += r.y * r.dp;
+        szc0 += zy;
+        scc0 += r.dc;
+        zpc0 += r.y * zp;
+        zcc0 += r.dz * r.dc;
         i += 1;
     }
 
+    finalize_packed_iv(
+        m,
+        sy0 + sy1,
+        packed.p0,
+        packed.c0_enr,
+        sp0 + sp1,
+        sz0 + sz1,
+        zp0 + zp1,
+        zy0 + zy1,
+        spc0 + spc1,
+        szc0 + szc1,
+        scc0 + scc1,
+        zpc0 + zpc1,
+        zcc0 + zcc1,
+        config,
+    )
+}
+
+/// Zero-allocation, single-pass, branchless 4x-unrolled Linear-Linear 2SLS bootstrap
+/// over explicit clustered row indices.
+fn fit_efc_linear_iv_indexed(
+    packed: &PackedIvData,
+    indices: &[usize],
+    config: &EfcConfig,
+) -> Result<[f64; 7]> {
+    let rows = &packed.rows;
+    let m = indices.len();
+    if m < 4 {
+        return Err(EinavselError::insufficient_data("efc::boot_iv_fast", 4, m));
+    }
+
+    let (mut sp0, mut sp1) = (0.0_f64, 0.0_f64);
+    let (mut sz0, mut sz1) = (0.0_f64, 0.0_f64);
+    let (mut sy0, mut sy1) = (0.0_f64, 0.0_f64);
+    let (mut zp0, mut zp1) = (0.0_f64, 0.0_f64);
+    let (mut zy0, mut zy1) = (0.0_f64, 0.0_f64);
+    let (mut spc0, mut spc1) = (0.0_f64, 0.0_f64);
+    let (mut szc0, mut szc1) = (0.0_f64, 0.0_f64);
+    let (mut scc0, mut scc1) = (0.0_f64, 0.0_f64);
+    let (mut zpc0, mut zpc1) = (0.0_f64, 0.0_f64);
+    let (mut zcc0, mut zcc1) = (0.0_f64, 0.0_f64);
+
+    let m4 = m & !3;
+    let mut i = 0usize;
+    while i < m4 {
+        let r0 = rows[indices[i]];
+        let r1 = rows[indices[i + 1]];
+        let r2 = rows[indices[i + 2]];
+        let r3 = rows[indices[i + 3]];
+
+        sp0 += r0.dp + r2.dp;
+        sp1 += r1.dp + r3.dp;
+        sz0 += r0.dz + r2.dz;
+        sz1 += r1.dz + r3.dz;
+        sy0 += r0.y + r2.y;
+        sy1 += r1.y + r3.y;
+
+        let zp_a = r0.dz * r0.dp;
+        let zp_b = r1.dz * r1.dp;
+        let zp_c = r2.dz * r2.dp;
+        let zp_d = r3.dz * r3.dp;
+        zp0 += zp_a + zp_c;
+        zp1 += zp_b + zp_d;
+
+        let zy_a = r0.dz * r0.y;
+        let zy_b = r1.dz * r1.y;
+        let zy_c = r2.dz * r2.y;
+        let zy_d = r3.dz * r3.y;
+        zy0 += zy_a + zy_c;
+        zy1 += zy_b + zy_d;
+
+        spc0 += r0.y * r0.dp + r2.y * r2.dp;
+        spc1 += r1.y * r1.dp + r3.y * r3.dp;
+        szc0 += zy_a + zy_c;
+        szc1 += zy_b + zy_d;
+        scc0 += r0.dc + r2.dc;
+        scc1 += r1.dc + r3.dc;
+        zpc0 += r0.y * zp_a + r2.y * zp_c;
+        zpc1 += r1.y * zp_b + r3.y * zp_d;
+        zcc0 += r0.dz * r0.dc + r2.dz * r2.dc;
+        zcc1 += r1.dz * r1.dc + r3.dz * r3.dc;
+        i += 4;
+    }
+    while i < m {
+        let r = rows[indices[i]];
+        sp0 += r.dp;
+        sz0 += r.dz;
+        sy0 += r.y;
+        let zp = r.dz * r.dp;
+        let zy = r.dz * r.y;
+        zp0 += zp;
+        zy0 += zy;
+        spc0 += r.y * r.dp;
+        szc0 += zy;
+        scc0 += r.dc;
+        zpc0 += r.y * zp;
+        zcc0 += r.dz * r.dc;
+        i += 1;
+    }
+
+    finalize_packed_iv(
+        m,
+        sy0 + sy1,
+        packed.p0,
+        packed.c0_enr,
+        sp0 + sp1,
+        sz0 + sz1,
+        zp0 + zp1,
+        zy0 + zy1,
+        spc0 + spc1,
+        szc0 + szc1,
+        scc0 + scc1,
+        zpc0 + zpc1,
+        zcc0 + zcc1,
+        config,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn finalize_packed_ols(
+    m: usize,
+    n_enr_f: f64,
+    p0: f64,
+    c0_enr: f64,
+    sum_dp_d: f64,
+    sum_dpp_d: f64,
+    sum_dpy_d: f64,
+    sum_dc_c: f64,
+    sum_dpp_c: f64,
+    sum_dpc_c: f64,
+    config: &EfcConfig,
+) -> Result<[f64; 7]> {
+    let n_enr = n_enr_f as usize;
     if n_enr < 3 || n_enr == m {
         return Err(EinavselError::insufficient_data(
             "efc::boot_fast enrolled",
@@ -2856,85 +3989,20 @@ fn fit_efc_linear_ols_fast(
             n_enr,
         ));
     }
+    let m_f = m as f64;
+    let inv_m = 1.0 / m_f;
+    let inv_e = 1.0 / n_enr_f;
 
-    let mean_p_d = sum_p_d / (m as f64);
-    let mean_y_d = sum_y_d / (m as f64);
-    let mean_p_c = sum_p_c / (n_enr as f64);
-    let mean_c_c = sum_c_c / (n_enr as f64);
+    let mean_dp_d = sum_dp_d * inv_m;
+    let mean_y_d = n_enr_f * inv_m;
+    let spp_d = sum_dpp_d - m_f * mean_dp_d * mean_dp_d;
+    let spy_d = sum_dpy_d - m_f * mean_dp_d * mean_y_d;
 
-    // Pass 2: 4x-unrolled centered sums of squares and cross-products.
-    let (mut pp0, mut pp1, mut pp2, mut pp3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut py0, mut py1, mut py2, mut py3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let mut spp_c = 0.0_f64;
-    let mut spc_c = 0.0_f64;
-
-    i = 0;
-    while i < m4 {
-        let i0 = indices[i];
-        let i1 = indices[i + 1];
-        let i2 = indices[i + 2];
-        let i3 = indices[i + 3];
-
-        let p0 = price[i0];
-        let p1 = price[i1];
-        let p2 = price[i2];
-        let p3 = price[i3];
-        let y0 = enrolled[i0];
-        let y1 = enrolled[i1];
-        let y2 = enrolled[i2];
-        let y3 = enrolled[i3];
-
-        let dp0 = p0 - mean_p_d;
-        let dp1 = p1 - mean_p_d;
-        let dp2 = p2 - mean_p_d;
-        let dp3 = p3 - mean_p_d;
-        pp0 += dp0 * dp0;
-        pp1 += dp1 * dp1;
-        pp2 += dp2 * dp2;
-        pp3 += dp3 * dp3;
-        py0 += dp0 * (y0 - mean_y_d);
-        py1 += dp1 * (y1 - mean_y_d);
-        py2 += dp2 * (y2 - mean_y_d);
-        py3 += dp3 * (y3 - mean_y_d);
-
-        if y0 == 1.0 {
-            let dpc = p0 - mean_p_c;
-            spp_c += dpc * dpc;
-            spc_c += dpc * (cost_flat[i0] - mean_c_c);
-        }
-        if y1 == 1.0 {
-            let dpc = p1 - mean_p_c;
-            spp_c += dpc * dpc;
-            spc_c += dpc * (cost_flat[i1] - mean_c_c);
-        }
-        if y2 == 1.0 {
-            let dpc = p2 - mean_p_c;
-            spp_c += dpc * dpc;
-            spc_c += dpc * (cost_flat[i2] - mean_c_c);
-        }
-        if y3 == 1.0 {
-            let dpc = p3 - mean_p_c;
-            spp_c += dpc * dpc;
-            spc_c += dpc * (cost_flat[i3] - mean_c_c);
-        }
-        i += 4;
-    }
-    let mut spp_d = (pp0 + pp1) + (pp2 + pp3);
-    let mut spy_d = (py0 + py1) + (py2 + py3);
-    while i < m {
-        let idx = indices[i];
-        let p = price[idx];
-        let y = enrolled[idx];
-        let dp = p - mean_p_d;
-        spp_d += dp * dp;
-        spy_d += dp * (y - mean_y_d);
-        if y == 1.0 {
-            let dpc = p - mean_p_c;
-            spp_c += dpc * dpc;
-            spc_c += dpc * (cost_flat[idx] - mean_c_c);
-        }
-        i += 1;
-    }
+    // Notice sum_dp_c == sum_dpy_d because y is binary {0.0, 1.0}!
+    let mean_dp_c = sum_dpy_d * inv_e;
+    let mean_dc_c = sum_dc_c * inv_e;
+    let spp_c = sum_dpp_c - n_enr_f * mean_dp_c * mean_dp_c;
+    let spc_c = sum_dpc_c - n_enr_f * mean_dp_c * mean_dc_c;
 
     if spp_d <= 1e-24 || spp_c <= 1e-24 {
         return Err(EinavselError::singular(
@@ -2944,14 +4012,175 @@ fn fit_efc_linear_ols_fast(
     }
 
     let beta_d = spy_d / spp_d;
-    let alpha_d = mean_y_d - beta_d * mean_p_d;
+    let alpha_d = mean_y_d - beta_d * (p0 + mean_dp_d);
     let beta_c = spc_c / spp_c;
-    let alpha_c = mean_c_c - beta_c * mean_p_c;
+    let alpha_c = (c0_enr + mean_dc_c) - beta_c * (p0 + mean_dp_c);
 
     let (p_eq, q_eq, p_eff, q_eff, dw, s_opt, _, _, _) =
         solve_linear_efc_welfare(alpha_d, beta_d, alpha_c, beta_c, config.admin_load, 0.0)?;
 
     Ok([beta_c, p_eq, q_eq, p_eff, q_eff, dw, s_opt])
+}
+
+/// Zero-allocation, single-pass, branchless 4x-unrolled Linear-Linear OLS bootstrap
+/// streaming directly from `FastUniformRange` (no index buffer, 1 cache-line fetch per draw).
+fn fit_efc_linear_ols_stream(
+    packed: &PackedOlsData,
+    sampler: &FastUniformRange,
+    rng: &mut Rng,
+    config: &EfcConfig,
+) -> Result<[f64; 7]> {
+    let rows = &packed.rows;
+    let m = rows.len();
+    if m < 4 {
+        return Err(EinavselError::insufficient_data("efc::boot_fast", 4, m));
+    }
+
+    let (mut sp0, mut sp1) = (0.0_f64, 0.0_f64);
+    let (mut sy0, mut sy1) = (0.0_f64, 0.0_f64);
+    let (mut pp0, mut pp1) = (0.0_f64, 0.0_f64);
+    let (mut py0, mut py1) = (0.0_f64, 0.0_f64);
+    let (mut scc0, mut scc1) = (0.0_f64, 0.0_f64);
+    let (mut ppc0, mut ppc1) = (0.0_f64, 0.0_f64);
+    let (mut pcc0, mut pcc1) = (0.0_f64, 0.0_f64);
+
+    let m4 = m & !3;
+    let mut i = 0usize;
+    while i < m4 {
+        let r0 = rows[sampler.sample(rng)];
+        let r1 = rows[sampler.sample(rng)];
+        let r2 = rows[sampler.sample(rng)];
+        let r3 = rows[sampler.sample(rng)];
+
+        sp0 += r0.dp + r2.dp;
+        sp1 += r1.dp + r3.dp;
+        sy0 += r0.y + r2.y;
+        sy1 += r1.y + r3.y;
+
+        let pp_a = r0.dp * r0.dp;
+        let pp_b = r1.dp * r1.dp;
+        let pp_c = r2.dp * r2.dp;
+        let pp_d = r3.dp * r3.dp;
+        pp0 += pp_a + pp_c;
+        pp1 += pp_b + pp_d;
+
+        py0 += r0.dp * r0.y + r2.dp * r2.y;
+        py1 += r1.dp * r1.y + r3.dp * r3.y;
+
+        scc0 += r0.dc + r2.dc;
+        scc1 += r1.dc + r3.dc;
+        ppc0 += r0.y * pp_a + r2.y * pp_c;
+        ppc1 += r1.y * pp_b + r3.y * pp_d;
+        pcc0 += r0.dp * r0.dc + r2.dp * r2.dc;
+        pcc1 += r1.dp * r1.dc + r3.dp * r3.dc;
+        i += 4;
+    }
+    while i < m {
+        let r = rows[sampler.sample(rng)];
+        sp0 += r.dp;
+        sy0 += r.y;
+        let pp = r.dp * r.dp;
+        pp0 += pp;
+        py0 += r.dp * r.y;
+        scc0 += r.dc;
+        ppc0 += r.y * pp;
+        pcc0 += r.dp * r.dc;
+        i += 1;
+    }
+
+    finalize_packed_ols(
+        m,
+        sy0 + sy1,
+        packed.p0,
+        packed.c0_enr,
+        sp0 + sp1,
+        pp0 + pp1,
+        py0 + py1,
+        scc0 + scc1,
+        ppc0 + ppc1,
+        pcc0 + pcc1,
+        config,
+    )
+}
+
+/// Zero-allocation, single-pass, branchless 4x-unrolled Linear-Linear OLS bootstrap
+/// over explicit clustered row indices.
+fn fit_efc_linear_ols_indexed(
+    packed: &PackedOlsData,
+    indices: &[usize],
+    config: &EfcConfig,
+) -> Result<[f64; 7]> {
+    let rows = &packed.rows;
+    let m = indices.len();
+    if m < 4 {
+        return Err(EinavselError::insufficient_data("efc::boot_fast", 4, m));
+    }
+
+    let (mut sp0, mut sp1) = (0.0_f64, 0.0_f64);
+    let (mut sy0, mut sy1) = (0.0_f64, 0.0_f64);
+    let (mut pp0, mut pp1) = (0.0_f64, 0.0_f64);
+    let (mut py0, mut py1) = (0.0_f64, 0.0_f64);
+    let (mut scc0, mut scc1) = (0.0_f64, 0.0_f64);
+    let (mut ppc0, mut ppc1) = (0.0_f64, 0.0_f64);
+    let (mut pcc0, mut pcc1) = (0.0_f64, 0.0_f64);
+
+    let m4 = m & !3;
+    let mut i = 0usize;
+    while i < m4 {
+        let r0 = rows[indices[i]];
+        let r1 = rows[indices[i + 1]];
+        let r2 = rows[indices[i + 2]];
+        let r3 = rows[indices[i + 3]];
+
+        sp0 += r0.dp + r2.dp;
+        sp1 += r1.dp + r3.dp;
+        sy0 += r0.y + r2.y;
+        sy1 += r1.y + r3.y;
+
+        let pp_a = r0.dp * r0.dp;
+        let pp_b = r1.dp * r1.dp;
+        let pp_c = r2.dp * r2.dp;
+        let pp_d = r3.dp * r3.dp;
+        pp0 += pp_a + pp_c;
+        pp1 += pp_b + pp_d;
+
+        py0 += r0.dp * r0.y + r2.dp * r2.y;
+        py1 += r1.dp * r1.y + r3.dp * r3.y;
+
+        scc0 += r0.dc + r2.dc;
+        scc1 += r1.dc + r3.dc;
+        ppc0 += r0.y * pp_a + r2.y * pp_c;
+        ppc1 += r1.y * pp_b + r3.y * pp_d;
+        pcc0 += r0.dp * r0.dc + r2.dp * r2.dc;
+        pcc1 += r1.dp * r1.dc + r3.dp * r3.dc;
+        i += 4;
+    }
+    while i < m {
+        let r = rows[indices[i]];
+        sp0 += r.dp;
+        sy0 += r.y;
+        let pp = r.dp * r.dp;
+        pp0 += pp;
+        py0 += r.dp * r.y;
+        scc0 += r.dc;
+        ppc0 += r.y * pp;
+        pcc0 += r.dp * r.dc;
+        i += 1;
+    }
+
+    finalize_packed_ols(
+        m,
+        sy0 + sy1,
+        packed.p0,
+        packed.c0_enr,
+        sp0 + sp1,
+        pp0 + pp1,
+        py0 + py1,
+        scc0 + scc1,
+        ppc0 + ppc1,
+        pcc0 + pcc1,
+        config,
+    )
 }
 
 /// Zero-allocation general OLS / Polynomial bootstrap replicate using `qr_solve_in_place_no_alloc`.
@@ -3131,6 +4360,17 @@ fn fit_efc_ols_qr_ws(
     } else {
         ws.beta_c[0] - ac_slope * price_mean
     };
+    if config.demand_spec == DemandSpec::Linear && config.cost_spec == AverageCostSpec::Linear {
+        let (p_eq, q_eq, p_eff, q_eff, dw, s_opt, _, _, _) = solve_linear_efc_welfare(
+            demand_intercept,
+            demand_slope,
+            ac_intercept,
+            ac_slope,
+            config.admin_load,
+            0.0,
+        )?;
+        return Ok([ac_slope, p_eq, q_eq, p_eff, q_eff, dw, s_opt]);
+    }
     let curves = EfcCurves {
         demand_intercept,
         demand_slope,
@@ -3363,6 +4603,17 @@ fn fit_efc_2sls_qr_ws(
     } else {
         ws.beta_c[0] - ac_slope * price_mean
     };
+    if config.demand_spec == DemandSpec::Linear && config.cost_spec == AverageCostSpec::Linear {
+        let (p_eq, q_eq, p_eff, q_eff, dw, s_opt, _, _, _) = solve_linear_efc_welfare(
+            demand_intercept,
+            demand_slope,
+            ac_intercept,
+            ac_slope,
+            config.admin_load,
+            0.0,
+        )?;
+        return Ok([ac_slope, p_eq, q_eq, p_eff, q_eff, dw, s_opt]);
+    }
     let curves = EfcCurves {
         demand_intercept,
         demand_slope,
@@ -3477,6 +4728,46 @@ fn run_efc_bootstrap(data: &EfcDataset, config: &EfcConfig) -> Result<BootstrapS
     let k_d = 1 + d_poly_deg + k_cov;
     let k_c = 1 + c_poly_deg + k_cov;
 
+    const HIST_BOOTSTRAP_MAX_N: usize = 512_000;
+    let use_hist_fast = clusters.is_none() && n <= HIST_BOOTSTRAP_MAX_N;
+
+    // Precompute cache-packed observation rows (or L2-resident SoA arrays for the histogram path)
+    // and invariant-divisor RNG sampler once before spawning worker threads.
+    let packed_iv_soa = if use_fast_linear_iv && use_hist_fast {
+        data.instruments
+            .as_ref()
+            .map(|zm| PackedIvSoA::build(&data.enrolled, &data.price, &cost_flat, zm.as_slice()))
+    } else {
+        None
+    };
+    let packed_ols_soa = if use_fast_linear_ols && use_hist_fast {
+        Some(PackedOlsSoA::build(&data.enrolled, &data.price, &cost_flat))
+    } else {
+        None
+    };
+    let packed_iv = if use_fast_linear_iv && !use_hist_fast {
+        data.instruments
+            .as_ref()
+            .map(|zm| PackedIvData::build(&data.enrolled, &data.price, &cost_flat, zm.as_slice()))
+    } else {
+        None
+    };
+    let packed_ols = if use_fast_linear_ols && !use_hist_fast {
+        Some(PackedOlsData::build(
+            &data.enrolled,
+            &data.price,
+            &cost_flat,
+        ))
+    } else {
+        None
+    };
+    let row_sampler = FastUniformRange::new(n)?;
+    let cluster_sampler = if let Some(ref cl) = clusters {
+        Some(FastUniformRange::new(cl.len())?)
+    } else {
+        None
+    };
+
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n_threads);
         for (t_idx, chunk) in all_draws.chunks_mut(chunk_size).enumerate() {
@@ -3485,8 +4776,26 @@ fn run_efc_bootstrap(data: &EfcDataset, config: &EfcConfig) -> Result<BootstrapS
             let cfg_ref = &boot_cfg;
             let cost_flat_ref = &cost_flat;
             let z_ref = data.instruments.as_ref();
+            let packed_iv_soa_ref = packed_iv_soa.as_ref();
+            let packed_ols_soa_ref = packed_ols_soa.as_ref();
+            let packed_iv_ref = packed_iv.as_ref();
+            let packed_ols_ref = packed_ols.as_ref();
+            let cl_sampler = cluster_sampler;
             handles.push(scope.spawn(move || {
-                let mut indices = Vec::with_capacity(n);
+                let needs_indices =
+                    clusters_ref.is_some() || !(use_fast_linear_ols || use_fast_linear_iv);
+                let mut indices = if needs_indices {
+                    Vec::with_capacity(n)
+                } else {
+                    Vec::new()
+                };
+                let mut hist_weights =
+                    if use_hist_fast && (use_fast_linear_iv || use_fast_linear_ols) {
+                        vec![0u8; n]
+                    } else {
+                        Vec::new()
+                    };
+                let mut hist_overflow = Vec::new();
                 let mut ws = if use_ws_ols || use_ws_2sls {
                     Some(EfcBootWorkspace::new(n, k_d, k_c, l_tot, k_cov))
                 } else {
@@ -3495,44 +4804,66 @@ fn run_efc_bootstrap(data: &EfcDataset, config: &EfcConfig) -> Result<BootstrapS
                 for (offset, slot) in chunk.iter_mut().enumerate() {
                     let rep = start_rep + offset;
                     let mut rng = Rng::from_seed_and_stream(cfg_ref.bootstrap_seed, rep as u64);
-                    indices.clear();
-                    if let Some(cl) = clusters_ref {
-                        let g = cl.len();
-                        for _ in 0..g {
-                            if let Ok(pick) = rng.gen_range_usize(g) {
-                                indices.extend_from_slice(&cl[pick]);
-                            }
-                        }
-                    } else {
-                        for _ in 0..n {
-                            if let Ok(pick) = rng.gen_range_usize(n) {
-                                indices.push(pick);
-                            }
-                        }
-                    }
 
-                    if use_fast_linear_ols {
-                        if let Ok(vals) = fit_efc_linear_ols_fast(
-                            &data.enrolled,
-                            &data.price,
-                            cost_flat_ref,
-                            &indices,
-                            cfg_ref,
-                        ) {
-                            *slot = Some(vals);
-                        }
-                    } else if use_fast_linear_iv {
-                        if let Some(zm) = z_ref {
-                            if let Ok(vals) = fit_efc_linear_iv_fast(
-                                &data.enrolled,
-                                &data.price,
-                                cost_flat_ref,
-                                zm.as_slice(),
-                                &indices,
+                    if !needs_indices {
+                        if let Some(soa_iv) = packed_iv_soa_ref {
+                            if let Ok(vals) = fit_efc_linear_iv_hist(
+                                soa_iv,
+                                &row_sampler,
+                                &mut rng,
+                                &mut hist_weights,
+                                &mut hist_overflow,
                                 cfg_ref,
                             ) {
                                 *slot = Some(vals);
                             }
+                        } else if let Some(soa_ols) = packed_ols_soa_ref {
+                            if let Ok(vals) = fit_efc_linear_ols_hist(
+                                soa_ols,
+                                &row_sampler,
+                                &mut rng,
+                                &mut hist_weights,
+                                &mut hist_overflow,
+                                cfg_ref,
+                            ) {
+                                *slot = Some(vals);
+                            }
+                        } else if let Some(p_iv) = packed_iv_ref {
+                            if let Ok(vals) =
+                                fit_efc_linear_iv_stream(p_iv, &row_sampler, &mut rng, cfg_ref)
+                            {
+                                *slot = Some(vals);
+                            }
+                        } else if let Some(p_ols) = packed_ols_ref {
+                            if let Ok(vals) =
+                                fit_efc_linear_ols_stream(p_ols, &row_sampler, &mut rng, cfg_ref)
+                            {
+                                *slot = Some(vals);
+                            }
+                        }
+                        continue;
+                    }
+
+                    indices.clear();
+                    if let (Some(cl), Some(cs)) = (clusters_ref, cl_sampler) {
+                        let g = cl.len();
+                        for _ in 0..g {
+                            let pick = cs.sample(&mut rng);
+                            indices.extend_from_slice(&cl[pick]);
+                        }
+                    } else {
+                        for _ in 0..n {
+                            indices.push(row_sampler.sample(&mut rng));
+                        }
+                    }
+
+                    if let Some(p_ols) = packed_ols_ref {
+                        if let Ok(vals) = fit_efc_linear_ols_indexed(p_ols, &indices, cfg_ref) {
+                            *slot = Some(vals);
+                        }
+                    } else if let Some(p_iv) = packed_iv_ref {
+                        if let Ok(vals) = fit_efc_linear_iv_indexed(p_iv, &indices, cfg_ref) {
+                            *slot = Some(vals);
                         }
                     } else if use_ws_ols {
                         if let Some(ref mut boot_ws) = ws {
@@ -3630,7 +4961,6 @@ pub fn permutation_test_efc_selection(
     let price_mean = base_core.curves.price_mean;
     let price_scale = base_core.curves.price_scale;
 
-    let all_idx: Vec<usize> = (0..n).collect();
     let enrolled_idx: Vec<usize> = (0..n).filter(|&i| data.enrolled[i] == 1.0).collect();
     let enrolled_costs: Vec<f64> = enrolled_idx
         .iter()
@@ -3638,8 +4968,10 @@ pub fn permutation_test_efc_selection(
         .collect();
 
     let demeaned_cov_c = match config.covariate_centering {
-        CovariateCentering::PopulationMean => demean_covariates_at(&data.covariates, &all_idx)?,
-        CovariateCentering::EnrolledMean => demean_covariates_at(&data.covariates, &enrolled_idx)?,
+        CovariateCentering::PopulationMean => demean_covariates_at(&data.covariates, None)?,
+        CovariateCentering::EnrolledMean => {
+            demean_covariates_at(&data.covariates, Some(&enrolled_idx))?
+        }
     };
     let c_poly_deg = match config.cost_spec {
         AverageCostSpec::Linear | AverageCostSpec::Exponential => 1,
@@ -3647,7 +4979,7 @@ pub fn permutation_test_efc_selection(
     };
     let w_c = build_design_matrix(
         &data.price,
-        &enrolled_idx,
+        Some(&enrolled_idx),
         c_poly_deg,
         price_mean,
         price_scale,
@@ -3660,7 +4992,7 @@ pub fn permutation_test_efc_selection(
             Some((w_c.qr()?, false))
         }
         (AverageCostSpec::Linear | AverageCostSpec::Polynomial { .. }, Some(z)) => {
-            let z_c = build_instrument_matrix(z, &enrolled_idx, &demeaned_cov_c)?;
+            let z_c = build_instrument_matrix(z, Some(&enrolled_idx), &demeaned_cov_c)?;
             let qr_z = z_c.qr()?;
             if qr_z.rank < z_c.cols() {
                 return Err(EinavselError::singular(
@@ -3677,7 +5009,7 @@ pub fn permutation_test_efc_selection(
             Some((w_hat.qr()?, false))
         }
         (AverageCostSpec::Exponential, Some(z)) => {
-            let z_c = build_instrument_matrix(z, &enrolled_idx, &demeaned_cov_c)?;
+            let z_c = build_instrument_matrix(z, Some(&enrolled_idx), &demeaned_cov_c)?;
             let qr_z = z_c.qr()?;
             if qr_z.rank < z_c.cols() {
                 return Err(EinavselError::singular(
@@ -3856,7 +5188,7 @@ fn make_summary(
 pub fn estimate_efc(data: &EfcDataset, config: &EfcConfig) -> Result<EfcResult> {
     config.validate()?;
     let (n_obs, n_enrolled) = data.validate()?;
-    let core = fit_efc_core(data, config)?;
+    let core = fit_efc_core_validated(data, config, n_obs, n_enrolled)?;
     let delta_ses = compute_delta_ses(&core.curves, &core.joint_vcov, &core.outcomes, config)?;
     let (boot_ses, boot_cis) = run_efc_bootstrap(data, config)?;
     let (selection_permutation_se, selection_permutation_p_value) = if config.permutation_reps >= 2

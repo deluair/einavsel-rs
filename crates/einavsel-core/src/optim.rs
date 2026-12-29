@@ -398,14 +398,14 @@ impl BfgsWorkspace {
     }
 }
 
-/// Multi-dimensional BFGS minimizer with strong Wolfe line search (Nocedal & Wright).
-pub fn bfgs_minimize<F>(
-    objective_and_grad: F,
+/// Zero-allocation BFGS minimizer writing gradients into a preallocated `&mut [f64]` slice.
+pub fn bfgs_minimize_into<F>(
+    mut objective_and_grad: F,
     x0: &[f64],
     config: &BfgsConfig,
 ) -> Result<BfgsResult>
 where
-    F: Fn(&[f64]) -> Result<(f64, Vec<f64>)>,
+    F: FnMut(&[f64], &mut [f64]) -> Result<f64>,
 {
     let n = x0.len();
     if n == 0 {
@@ -428,19 +428,19 @@ where
         || !(0.0 < config.wolfe_c1 && config.wolfe_c1 < config.wolfe_c2 && config.wolfe_c2 < 1.0)
     {
         return Err(EinavselError::invalid_param(
-            "BfgsConfig",
-            "require max_iter >= 1, max_line_search_evals >= 1, grad_tol > 0, f_rel_tol >= 0, and 0 < wolfe_c1 < wolfe_c2 < 1",
-        ));
+                "BfgsConfig",
+                "require max_iter >= 1, max_line_search_evals >= 1, grad_tol > 0, f_rel_tol >= 0, and 0 < wolfe_c1 < wolfe_c2 < 1",
+            ));
     }
 
     let mut x = x0.to_vec();
-    let (mut f_val, mut grad) = objective_and_grad(&x)?;
-    if !f_val.is_finite() || grad.len() != n || grad.iter().any(|v| !v.is_finite()) {
+    let mut grad = vec![0.0_f64; n];
+    let mut f_val = objective_and_grad(&x, &mut grad)?;
+    if !f_val.is_finite() || grad.iter().any(|v| !v.is_finite()) {
         return Err(EinavselError::non_finite("optim::bfgs_minimize::init"));
     }
     let mut func_evals = 1usize;
 
-    // Inverse Hessian approximation H_k initialized to I_n.
     let mut h_inv = vec![0.0; n * n];
     for i in 0..n {
         h_inv[i * n + i] = 1.0;
@@ -466,7 +466,6 @@ where
     for iter in 1..=config.max_iter {
         iterations = iter;
 
-        // Compute search direction p = -H_k * g_k using 4x unrolled dot products.
         for i in 0..n {
             ws.p[i] = -dot_unrolled4_raw(&h_inv[i * n..(i + 1) * n], &grad);
         }
@@ -474,7 +473,6 @@ where
         let mut reset_to_sd = false;
         let mut dir_deriv = dot_unrolled4_raw(&grad, &ws.p);
         if !dir_deriv.is_finite() || dir_deriv >= 0.0 {
-            // Reset H_k to identity and fall back to steepest descent.
             h_inv.fill(0.0);
             for i in 0..n {
                 h_inv[i * n + i] = 1.0;
@@ -487,9 +485,8 @@ where
             }
         }
 
-        // Strong Wolfe line search reusing workspace buffers.
-        let (mut alpha, mut f_new, evals) = strong_wolfe_line_search(
-            &objective_and_grad,
+        let (mut alpha, mut f_new, evals) = strong_wolfe_line_search_into(
+            &mut objective_and_grad,
             &x,
             f_val,
             &grad,
@@ -501,7 +498,6 @@ where
         )?;
         func_evals += evals;
 
-        // If quasi-Newton step stalled with alpha == 0, reset H_k = I and retry steepest descent once.
         if alpha == 0.0 && !reset_to_sd {
             h_inv.fill(0.0);
             for i in 0..n {
@@ -510,8 +506,8 @@ where
             }
             let sd_deriv = dot_unrolled4_raw(&grad, &ws.p);
             if sd_deriv < 0.0 && sd_deriv.is_finite() {
-                let (a2, f2, e2) = strong_wolfe_line_search(
-                    &objective_and_grad,
+                let (a2, f2, e2) = strong_wolfe_line_search_into(
+                    &mut objective_and_grad,
                     &x,
                     f_val,
                     &grad,
@@ -551,14 +547,12 @@ where
             break;
         }
 
-        // Curvature safeguard for BFGS inverse Hessian update.
         let sy = dot_unrolled4_raw(&ws.s, &ws.y);
         let s_norm = sum_sq_unrolled4_raw(&ws.s).sqrt();
         let yy = sum_sq_unrolled4_raw(&ws.y);
         let y_norm = yy.sqrt();
         if sy > 1e-12 * s_norm * y_norm {
             let rho = 1.0 / sy;
-            // On iteration 1, scale initial H_0 = (s^T y / y^T y) I (Nocedal & Wright Eq. 6.20).
             if iter == 1 && yy > 0.0 {
                 let gamma = sy / yy;
                 h_inv.fill(0.0);
@@ -567,7 +561,6 @@ where
                 }
             }
 
-            // H_{k+1} = (I - rho s y^T) H_k (I - rho y s^T) + rho s s^T.
             for i in 0..n {
                 ws.hy[i] = dot_unrolled4_raw(&h_inv[i * n..(i + 1) * n], &ws.y);
             }
@@ -597,9 +590,35 @@ where
     })
 }
 
+/// Multi-dimensional BFGS minimizer with strong Wolfe line search (Nocedal & Wright).
+pub fn bfgs_minimize<F>(
+    objective_and_grad: F,
+    x0: &[f64],
+    config: &BfgsConfig,
+) -> Result<BfgsResult>
+where
+    F: Fn(&[f64]) -> Result<(f64, Vec<f64>)>,
+{
+    bfgs_minimize_into(
+        |x, g_out| {
+            let (f, g) = objective_and_grad(x)?;
+            if g.len() != g_out.len() {
+                return Err(EinavselError::dim_mismatch(
+                    format!("gradient length {}", g_out.len()),
+                    format!("gradient length {}", g.len()),
+                ));
+            }
+            g_out.copy_from_slice(&g);
+            Ok(f)
+        },
+        x0,
+        config,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-fn strong_wolfe_line_search<F>(
-    f_and_g: &F,
+fn strong_wolfe_line_search_into<F>(
+    f_and_g: &mut F,
     x: &[f64],
     f0: f64,
     grad0: &[f64],
@@ -610,7 +629,7 @@ fn strong_wolfe_line_search<F>(
     ws: &mut BfgsWorkspace,
 ) -> Result<(f64, f64, usize)>
 where
-    F: Fn(&[f64]) -> Result<(f64, Vec<f64>)>,
+    F: FnMut(&[f64], &mut [f64]) -> Result<f64>,
 {
     let n = x.len();
     let mut evals = 0usize;
@@ -626,13 +645,13 @@ where
         for i in 0..n {
             ws.xt[i] = x[i] + alpha * ws.p[i];
         }
-        let eval_res = f_and_g(&ws.xt);
+        let eval_res = f_and_g(&ws.xt, &mut ws.grad_new);
         evals += 1;
-        let (ft, gt, dgt) = match eval_res {
-            Ok((ft, gt)) if ft.is_finite() && gt.len() == n => {
-                let dgt = dot_unrolled4_raw(&gt, &ws.p);
+        let (ft, dgt) = match eval_res {
+            Ok(ft) if ft.is_finite() => {
+                let dgt = dot_unrolled4_raw(&ws.grad_new, &ws.p);
                 if dgt.is_finite() {
-                    (ft, gt, dgt)
+                    (ft, dgt)
                 } else {
                     alpha *= 0.25;
                     if alpha < 1e-14 {
@@ -654,11 +673,11 @@ where
             best_alpha = alpha;
             ws.best_x.copy_from_slice(&ws.xt);
             best_f = ft;
-            ws.best_g.copy_from_slice(&gt);
+            ws.best_g.copy_from_slice(&ws.grad_new);
         }
 
         if ft > f0 + c1 * alpha * g0 || (step > 0 && ft >= f_prev) {
-            return zoom(
+            return zoom_into(
                 f_and_g,
                 x,
                 alpha_prev,
@@ -678,12 +697,11 @@ where
 
         if dgt.abs() <= -c2 * g0 {
             ws.x_new.copy_from_slice(&ws.xt);
-            ws.grad_new.copy_from_slice(&gt);
             return Ok((alpha, ft, evals));
         }
 
         if dgt >= 0.0 {
-            return zoom(
+            return zoom_into(
                 f_and_g,
                 x,
                 alpha,
@@ -712,8 +730,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn zoom<F>(
-    f_and_g: &F,
+fn zoom_into<F>(
+    f_and_g: &mut F,
     x: &[f64],
     mut a_lo: f64,
     mut f_lo: f64,
@@ -729,7 +747,7 @@ fn zoom<F>(
     ws: &mut BfgsWorkspace,
 ) -> Result<(f64, f64, usize)>
 where
-    F: Fn(&[f64]) -> Result<(f64, Vec<f64>)>,
+    F: FnMut(&[f64], &mut [f64]) -> Result<f64>,
 {
     let n = x.len();
     for _ in 0..budget.max(1) {
@@ -741,11 +759,11 @@ where
             ws.xt[i] = x[i] + a_j * ws.p[i];
         }
         evals += 1;
-        let (ft, gt, dgt) = match f_and_g(&ws.xt) {
-            Ok((ft, gt)) if ft.is_finite() && gt.len() == n => {
-                let dgt = dot_unrolled4_raw(&gt, &ws.p);
+        let (ft, dgt) = match f_and_g(&ws.xt, &mut ws.grad_new) {
+            Ok(ft) if ft.is_finite() => {
+                let dgt = dot_unrolled4_raw(&ws.grad_new, &ws.p);
                 if dgt.is_finite() {
-                    (ft, gt, dgt)
+                    (ft, dgt)
                 } else {
                     a_hi = a_j;
                     continue;
@@ -761,7 +779,7 @@ where
             best_alpha = a_j;
             best_f = ft;
             ws.best_x.copy_from_slice(&ws.xt);
-            ws.best_g.copy_from_slice(&gt);
+            ws.best_g.copy_from_slice(&ws.grad_new);
         }
 
         if ft > f0 + c1 * a_j * g0 || ft >= f_lo {
@@ -769,7 +787,6 @@ where
         } else {
             if dgt.abs() <= -c2 * g0 {
                 ws.x_new.copy_from_slice(&ws.xt);
-                ws.grad_new.copy_from_slice(&gt);
                 return Ok((a_j, ft, evals));
             }
             if dgt * (a_hi - a_lo) >= 0.0 {
@@ -785,16 +802,22 @@ where
     Ok((best_alpha, best_f, evals))
 }
 
-/// Central finite-difference gradient $\nabla f(x)$ using step $h_k = \epsilon^{1/3}\max(1, |x_k|)$.
-pub fn central_diff_gradient<F>(f: F, x: &[f64]) -> Result<Vec<f64>>
+/// Zero-allocation central finite-difference gradient writing into preallocated `grad_out`
+/// using preallocated `work` slice.
+pub fn central_diff_gradient_into<F>(
+    mut f: F,
+    x: &[f64],
+    work: &mut [f64],
+    grad_out: &mut [f64],
+) -> Result<()>
 where
-    F: Fn(&[f64]) -> Result<f64>,
+    F: FnMut(&[f64]) -> Result<f64>,
 {
     let n = x.len();
-    if n == 0 {
+    if n == 0 || work.len() != n || grad_out.len() != n {
         return Err(EinavselError::invalid_param(
             "x",
-            "parameter vector must be non-empty",
+            "parameter vector and scratch buffers must be non-empty and equal length",
         ));
     }
     if x.iter().any(|v| !v.is_finite()) {
@@ -802,31 +825,43 @@ where
     }
 
     let cbrt_eps = f64::EPSILON.cbrt();
-    let mut grad = vec![0.0; n];
-    let mut work = x.to_vec();
+    work.copy_from_slice(x);
 
     for k in 0..n {
         let h = cbrt_eps * x[k].abs().max(1.0);
         let xk = x[k];
         work[k] = xk + h;
-        let fp = f(&work)?;
+        let fp = f(work)?;
         work[k] = xk - h;
-        let fm = f(&work)?;
+        let fm = f(work)?;
         work[k] = xk;
         let d = (fp - fm) / (2.0 * h);
         if !d.is_finite() {
             return Err(EinavselError::non_finite("optim::central_diff_gradient"));
         }
-        grad[k] = d;
+        grad_out[k] = d;
     }
 
+    Ok(())
+}
+
+/// Central finite-difference gradient $\nabla f(x)$ using step $h_k = \epsilon^{1/3}\max(1, |x_k|)$.
+pub fn central_diff_gradient<F>(f: F, x: &[f64]) -> Result<Vec<f64>>
+where
+    F: Fn(&[f64]) -> Result<f64>,
+{
+    let n = x.len();
+    let mut grad = vec![0.0; n];
+    let mut work = vec![0.0; n];
+    central_diff_gradient_into(f, x, &mut work, &mut grad)?;
     Ok(grad)
 }
 
-/// Central finite-difference Hessian $\nabla^2 f(x)$ using 4-point cross-differences.
-pub fn central_diff_hessian<F>(f: F, x: &[f64]) -> Result<Matrix>
+/// Central finite-difference Hessian $\nabla^2 f(x)$ using 4-point cross-differences,
+/// accepting a mutable closure so callers can reuse scratch workspaces with zero inner allocations.
+pub(crate) fn central_diff_hessian_mut<F>(mut f: F, x: &[f64]) -> Result<Matrix>
 where
-    F: Fn(&[f64]) -> Result<f64>,
+    F: FnMut(&[f64]) -> Result<f64>,
 {
     let n = x.len();
     if n == 0 {
@@ -893,11 +928,24 @@ where
     Ok(hess)
 }
 
-/// Solve a smooth $n$-dimensional nonlinear system $F(x) = 0$ via damped Newton-Raphson with
-/// central-difference Jacobian and Armijo backtracking on $\|F(x)\|_2^2$.
-pub fn newton_system<F>(f: F, x0: &[f64], tol: f64, max_iter: usize) -> Result<(Vec<f64>, usize)>
+/// Central finite-difference Hessian $\nabla^2 f(x)$ using 4-point cross-differences.
+pub fn central_diff_hessian<F>(f: F, x: &[f64]) -> Result<Matrix>
 where
-    F: Fn(&[f64]) -> Result<Vec<f64>>,
+    F: Fn(&[f64]) -> Result<f64>,
+{
+    central_diff_hessian_mut(f, x)
+}
+
+/// Zero-allocation damped Newton-Raphson nonlinear system solver writing residuals into
+/// preallocated `&mut [f64]` scratch slices (zero heap allocations inside solver iterations).
+pub fn newton_system_into<F>(
+    mut f_into: F,
+    x0: &[f64],
+    tol: f64,
+    max_iter: usize,
+) -> Result<(Vec<f64>, usize)>
+where
+    F: FnMut(&[f64], &mut [f64]) -> Result<()>,
 {
     let n = x0.len();
     if n == 0 || !tol.is_finite() || tol <= 0.0 || max_iter == 0 {
@@ -911,13 +959,8 @@ where
     }
 
     let mut x = x0.to_vec();
-    let mut fx = f(&x)?;
-    if fx.len() != n {
-        return Err(EinavselError::dim_mismatch(
-            format!("residual length {n}"),
-            format!("residual length {}", fx.len()),
-        ));
-    }
+    let mut fx = vec![0.0_f64; n];
+    f_into(&x, &mut fx)?;
     if fx.iter().any(|v| !v.is_finite()) {
         return Err(EinavselError::non_finite("optim::newton_system::init"));
     }
@@ -932,6 +975,9 @@ where
     let mut lu_buf = vec![0.0_f64; n * n];
     let mut pivot_buf = vec![0usize; n];
     let mut work = x.clone();
+    let mut fp_buf = vec![0.0_f64; n];
+    let mut fm_buf = vec![0.0_f64; n];
+    let mut f_cand = vec![0.0_f64; n];
     let mut neg_fx = vec![0.0_f64; n];
     let mut step = vec![0.0_f64; n];
     let mut x_cand = vec![0.0_f64; n];
@@ -943,12 +989,12 @@ where
             let inv_2h = 1.0 / (2.0 * h);
             let xj = x[j];
             work[j] = xj + h;
-            let fp = f(&work)?;
+            f_into(&work, &mut fp_buf)?;
             work[j] = xj - h;
-            let fm = f(&work)?;
+            f_into(&work, &mut fm_buf)?;
             work[j] = xj;
             for i in 0..n {
-                let d = (fp[i] - fm[i]) * inv_2h;
+                let d = (fp_buf[i] - fm_buf[i]) * inv_2h;
                 if !d.is_finite() {
                     return Err(EinavselError::non_finite("optim::newton_system::jac"));
                 }
@@ -968,13 +1014,13 @@ where
             for i in 0..n {
                 x_cand[i] = x[i] + alpha * step[i];
             }
-            if let Ok(f_cand) = f(&x_cand) {
+            if f_into(&x_cand, &mut f_cand).is_ok() {
                 let cand_merit = sum_sq_unrolled4_raw(&f_cand);
                 if cand_merit.is_finite()
                     && (inf_norm(&f_cand) <= tol || cand_merit < cur_merit * (1.0 - 1e-4 * alpha))
                 {
                     x.copy_from_slice(&x_cand);
-                    fx = f_cand;
+                    fx.copy_from_slice(&f_cand);
                     accepted = true;
                     break;
                 }
@@ -998,4 +1044,28 @@ where
         iterations: max_iter,
         residual: inf_norm(&fx),
     })
+}
+
+/// Solve a smooth $n$-dimensional nonlinear system $F(x) = 0$ via damped Newton-Raphson with
+/// central-difference Jacobian and Armijo backtracking on $\|F(x)\|_2^2$.
+pub fn newton_system<F>(f: F, x0: &[f64], tol: f64, max_iter: usize) -> Result<(Vec<f64>, usize)>
+where
+    F: Fn(&[f64]) -> Result<Vec<f64>>,
+{
+    newton_system_into(
+        |x, out| {
+            let v = f(x)?;
+            if v.len() != out.len() {
+                return Err(EinavselError::dim_mismatch(
+                    format!("residual length {}", out.len()),
+                    format!("residual length {}", v.len()),
+                ));
+            }
+            out.copy_from_slice(&v);
+            Ok(())
+        },
+        x0,
+        tol,
+        max_iter,
+    )
 }

@@ -23,6 +23,7 @@ impl SplitMix64 {
     }
 
     /// Advance the state and return the next 64-bit pseudorandom word.
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
@@ -37,6 +38,87 @@ impl SplitMix64 {
 pub struct Rng {
     state: [u64; 4],
     spare_normal: Option<f64>,
+}
+
+/// Precomputed invariant-divisor uniform index sampler (`[0, upper)`) using exact
+/// Granlund-Montgomery (1994) reciprocal multiplication.
+///
+/// Produces the **exact bit-for-bit identical** draw sequence as [`Rng::gen_range_usize`]
+/// while eliminating both per-call `u64` divisions (`threshold` and `r % bound`) inside hot
+/// bootstrap loops.
+#[derive(Debug, Clone, Copy)]
+pub struct FastUniformRange {
+    bound: u64,
+    threshold: u64,
+    /// Power-of-two mask if `bound.is_power_of_two()`, otherwise `0`.
+    pow2_mask: u64,
+    /// Granlund-Montgomery reduced multiplier `m' = floor(2^64 * (2^l - d) / d) + 1`.
+    m_prime: u64,
+    /// Final right shift `l - 1` (`0` when `bound == 1` or power of two).
+    shift: u32,
+}
+
+impl FastUniformRange {
+    /// Precompute fast division constants for uniform sampling in `[0, upper)`.
+    pub fn new(upper: usize) -> Result<Self> {
+        if upper == 0 {
+            return Err(EinavselError::invalid_param(
+                "upper",
+                "upper bound must be strictly positive",
+            ));
+        }
+        let bound = upper as u64;
+        if bound == 1 {
+            return Ok(Self {
+                bound: 1,
+                threshold: 0,
+                pow2_mask: 0,
+                m_prime: 0,
+                shift: 0,
+            });
+        }
+        if bound.is_power_of_two() {
+            return Ok(Self {
+                bound,
+                threshold: 0,
+                pow2_mask: bound - 1,
+                m_prime: 0,
+                shift: 0,
+            });
+        }
+        let threshold = bound.wrapping_neg() % bound;
+        let l = 64 - bound.leading_zeros();
+        let two_l_minus_d = (1u128 << l) - (bound as u128);
+        let m_prime = ((two_l_minus_d << 64) / (bound as u128) + 1) as u64;
+        Ok(Self {
+            bound,
+            threshold,
+            pow2_mask: 0,
+            m_prime,
+            shift: l - 1,
+        })
+    }
+
+    /// Sample one uniform index in `[0, upper)` from `rng`, bit-for-bit identical to
+    /// `rng.gen_range_usize(upper)`.
+    #[inline]
+    pub fn sample(&self, rng: &mut Rng) -> usize {
+        if self.bound == 1 {
+            let _ = rng.next_u64();
+            return 0;
+        }
+        if self.pow2_mask != 0 {
+            return (rng.next_u64() & self.pow2_mask) as usize;
+        }
+        loop {
+            let r = rng.next_u64();
+            if r >= self.threshold {
+                let t1 = (((r as u128) * (self.m_prime as u128)) >> 64) as u64;
+                let q = (t1 + ((r - t1) >> 1)) >> self.shift;
+                return (r - q * self.bound) as usize;
+            }
+        }
+    }
 }
 
 impl Rng {
@@ -67,6 +149,7 @@ impl Rng {
     }
 
     /// Return the next 64-bit unsigned integer from Xoshiro256\*\*.
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
         let result = self.state[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
         let t = self.state[1] << 17;

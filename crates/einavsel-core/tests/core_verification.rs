@@ -1511,3 +1511,138 @@ fn test_efc_2sls_fast_and_workspace_bootstrap_determinism() {
         "IV2 p_eq boot SE vs delta SE diff: {rel_diff_2}"
     );
 }
+
+#[test]
+fn test_blocked_linalg_over_64x64_parity() {
+    let mut rng = Rng::from_seed(20_261_229);
+
+    // 1. Blocked GEMM (99x83 * 83x77) vs naive dot-product definition (non-multiple of 32 tiles).
+    let (m, p, n) = (99usize, 83usize, 77usize);
+    let a_vec: Vec<f64> = (0..m * p)
+        .map(|_| rng.next_uniform(-2.0, 2.0).unwrap())
+        .collect();
+    let b_vec: Vec<f64> = (0..p * n)
+        .map(|_| rng.next_uniform(-2.0, 2.0).unwrap())
+        .collect();
+    let a = Matrix::from_vec(m, p, a_vec.clone()).unwrap();
+    let b = Matrix::from_vec(p, n, b_vec.clone()).unwrap();
+    let c = a.matmul(&b).unwrap();
+    for i in 0..m {
+        for j in 0..n {
+            let mut exact = 0.0_f64;
+            for k in 0..p {
+                exact += a_vec[i * p + k] * b_vec[k * n + j];
+            }
+            assert!(
+                (c.get(i, j).unwrap() - exact).abs() <= 1e-12,
+                "blocked matmul mismatch at ({i},{j})"
+            );
+        }
+    }
+
+    // 2. Panel-blocked transpose_matmul (150x75^T * 150x69) vs explicit transpose().matmul().
+    let (mr, pc, nc) = (150usize, 75usize, 69usize);
+    let x_mat = Matrix::from_vec(
+        mr,
+        pc,
+        (0..mr * pc)
+            .map(|_| rng.next_uniform(-1.5, 1.5).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let y_mat = Matrix::from_vec(
+        mr,
+        nc,
+        (0..mr * nc)
+            .map(|_| rng.next_uniform(-1.5, 1.5).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let xty_blocked = x_mat.transpose_matmul(&y_mat).unwrap();
+    let xty_ref = x_mat.transpose().unwrap().matmul(&y_mat).unwrap();
+    for i in 0..pc {
+        for j in 0..nc {
+            assert!(
+                (xty_blocked.get(i, j).unwrap() - xty_ref.get(i, j).unwrap()).abs() < 1e-11,
+                "blocked transpose_matmul mismatch at ({i},{j})"
+            );
+        }
+    }
+
+    // 3. Panel-blocked Cholesky (97x97 SPD: S = M^T M + 5 I).
+    let dim_c = 97usize;
+    let m_spd = Matrix::from_vec(
+        dim_c + 20,
+        dim_c,
+        (0..(dim_c + 20) * dim_c)
+            .map(|_| rng.next_uniform(-1.0, 1.0).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let mut spd = m_spd.transpose_matmul(&m_spd).unwrap();
+    for i in 0..dim_c {
+        let d = spd.get(i, i).unwrap();
+        spd.set(i, i, d + 5.0).unwrap();
+    }
+    let chol = spd.cholesky().unwrap();
+    let recon_spd = chol.lower.matmul(&chol.lower.transpose().unwrap()).unwrap();
+    for i in 0..dim_c {
+        for j in 0..dim_c {
+            assert!(
+                (recon_spd.get(i, j).unwrap() - spd.get(i, j).unwrap()).abs() < 1e-11,
+                "blocked Cholesky L L^T mismatch at ({i},{j})"
+            );
+        }
+    }
+    let rhs_c: Vec<f64> = (0..dim_c)
+        .map(|_| rng.next_uniform(-3.0, 3.0).unwrap())
+        .collect();
+    let sol_chol = chol.solve(&rhs_c).unwrap();
+    let sol_lu = spd.lu().unwrap().solve(&rhs_c).unwrap();
+    for i in 0..dim_c {
+        assert!(
+            (sol_chol[i] - sol_lu[i]).abs() < 1e-11,
+            "blocked Cholesky solve vs LU mismatch at {i}"
+        );
+    }
+
+    // 4. Compact-WY blocked Householder QR (165x73) orthogonality, reconstruction, and OLS recovery.
+    let (mq, nq) = (165usize, 73usize);
+    let q_in = Matrix::from_vec(
+        mq,
+        nq,
+        (0..mq * nq).map(|_| rng.next_standard_normal()).collect(),
+    )
+    .unwrap();
+    let qr = q_in.qr().unwrap();
+    assert_eq!(qr.rank, nq);
+    let qtq = qr.q.transpose_matmul(&qr.q).unwrap();
+    for i in 0..nq {
+        for j in 0..nq {
+            let exp = if i == j { 1.0 } else { 0.0 };
+            assert!(
+                (qtq.get(i, j).unwrap() - exp).abs() < 1e-12,
+                "Compact-WY Q^T Q mismatch at ({i},{j}): {}",
+                qtq.get(i, j).unwrap()
+            );
+        }
+    }
+    let qr_recon = qr.q.matmul(&qr.r).unwrap();
+    for i in 0..mq {
+        for j in 0..nq {
+            assert!(
+                (qr_recon.get(i, j).unwrap() - q_in.get(i, j).unwrap()).abs() < 1e-11,
+                "Compact-WY Q*R reconstruction mismatch at ({i},{j})"
+            );
+        }
+    }
+    let true_b: Vec<f64> = (0..nq).map(|k| ((k as f64) * 0.13).sin()).collect();
+    let y_exact = q_in.matvec(&true_b).unwrap();
+    let b_hat = qr.solve_least_squares(&y_exact).unwrap();
+    for k in 0..nq {
+        assert!(
+            (b_hat[k] - true_b[k]).abs() < 1e-11,
+            "Compact-WY OLS recovery mismatch at {k}"
+        );
+    }
+}

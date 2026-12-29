@@ -25,7 +25,7 @@ Empirical health-insurance pipelines typically split across incompatible tools: 
 
 ## Live Measured Benchmarks
 
-All primary timings below come directly from [`benchmarks/results.json`](benchmarks/results.json) (measured at `2026-12-29T10:09:51Z`). Each engine solves the exact same estimation problem on identical CSV inputs generated deterministically by [`benchmarks/generate_data.py`](benchmarks/generate_data.py) (master seed `42`):
+All primary timings below come directly from [`benchmarks/results.json`](benchmarks/results.json) (measured at `2026-12-29T17:15:02Z`). Each engine solves the exact same estimation problem on identical CSV inputs generated deterministically by [`benchmarks/generate_data.py`](benchmarks/generate_data.py) (master seed `42`):
 
 - **`scale.csv` ($N = 100{,}000$):** EFC (2010) 2SLS demand/AC estimation + stacked HC1 sandwich SEs + $B = 200$ bootstrap replicates, plus Medicare Part D donut-hole ($z^* = \$2{,}500$, $p_1 = 0.25 \to p_2 = 1.00$) degree-7 bunching with exact multiplicative integration constraint + $B = 500$ residual bootstrap replicates.
 - **`parity.csv` ($N = 5{,}000$):** Full parity suite running EFC 2SLS, EFC OLS, bunching (closed-form and iterative convergence check), and 102 analytic identity checks (closed-form EFC, EFRSC linear CE & 4-regime decomposition, Kleven-Waseem notch elasticity, and 4-plan ACA transfers).
@@ -37,43 +37,44 @@ Speedups compare engines measured on the **exact same host** using exact unround
 
 | Host | Engine (Version / Threads) | Cold (ms) | Warm E2E Median (ms) | Warm E2E Min–Max (ms) | Warm Compute Median (ms) | Same-Host Speedup (E2E / Compute) |
 |---|---|---:|---:|---:|---:|---:|
-| **`m4`** (Apple M4) | **Rust `einavsel`** (`10` threads) | 104.41 | **80.95** | 75.76–89.35 | **68.46** | — |
-| **`m4`** (Apple M4) | Python (NumPy `2.6.0`, pandas `3.1.2`, statsmodels `0.15.0`) | 208.57 | 267.01 | 196.36–289.83 | 260.15 | **3.30×** / **3.80×** |
-| **`m5`** (Apple M5) | **Rust `einavsel`** (`10` threads) | 69.12 | **68.09** | 67.39–69.12 | **55.99** | — |
-| **`m5`** (Apple M5) | R (`4.6.2`, `2026-10-29`) | 634.00 | 627.00 | 626.00–628.00 | 625.00 | **9.21×** / **11.16×** |
-| **`mm4`** (Mac Mini M4) | **Rust `einavsel`** (`10` threads) | 103.29 | **81.57** | 78.17–83.51 | **68.50** | — |
-| **`mm4`** (Mac Mini M4) | StataNow (`19.5 SE`, born `08 Apr 2025`) | 2,188.00 | 2,026.00 | 2,010.00–2,169.00 | 1,960.00 | **24.84×** / **28.61×** |
-| **`ms5`** | **Rust `einavsel`** (`18` threads) | 64.17 | **50.12** | 48.92–51.28 | **37.76** | Reference only (no other engine run on `ms5`) |
-| **`b3`** (Ryzen 7 6800H) | Python (NumPy `2.6.0`, pandas `3.1.2`, statsmodels `0.15.0`) | 544.21 | 512.11 | 506.20–514.14 | 498.60 | See note below (`rust_b3` is `null` in `results.json`) |
+| **`m4`** (Apple M4) | **Rust `einavsel`** (`10` threads) | 29.03 | **22.61** | 21.30–22.70 | **19.25** | — |
+| **`m4`** (Apple M4) | Python (NumPy `2.6.0`, pandas `3.1.2`, statsmodels `0.15.0`) | 213.88 | 201.83 | 200.71–209.16 | 195.15 | **8.93×** / **10.14×** |
+| **`m5`** (Apple M5) | **Rust `einavsel`** (`10` threads) | 21.84 | **19.92** | 19.63–20.37 | **17.51** | — |
+| **`m5`** (Apple M5) | R (`4.6.2`, `2026-10-29`) | 641.00 | 642.00 | 640.00–642.00 | 640.00 | **32.24×** / **36.56×** |
+| **`mm4`** (Mac Mini M4) | **Rust `einavsel`** (`10` threads) | 24.55 | **25.22** | 24.43–28.43 | **22.30** | — |
+| **`mm4`** (Mac Mini M4) | StataNow (`19.5 SE`, born `08 Apr 2025`) | 2,204.00 | 2,138.00 | 2,098.00–2,148.00 | 2,068.00 | **84.79×** / **92.74×** |
+| **`ms5`** | **Rust `einavsel`** (`18` threads) | 14.73 | **14.37** | 14.09–15.61 | **11.96** | Reference only (no other engine run on `ms5`) |
+| **`b3`** (Ryzen 7 6800H) | Python (NumPy `2.6.0`, pandas `3.1.2`, statsmodels `0.15.0`) | 669.64 | 532.00 | 531.21–564.61 | 518.63 | See note below (`rust_b3` is `null` in `results.json`) |
 
-> **Honest reporting note on `b3`:** In `benchmarks/results.json`, `engines.rust_b3` is `null` (not embedded in the aggregated JSON). The standalone `b3` Rust scale benchmark saved in [`benchmarks/rust_scale.json`](benchmarks/rust_scale.json) and summarized in [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json) (`16` threads, same Ryzen 7 6800H Linux host) measured `169.40 ms` cold, **`153.53 ms`** warm E2E median (min `153.14 ms`, max `157.69 ms`), **`121.55 ms`** warm compute median, and **`103.36 MB`** peak RSS — **`3.34×` faster E2E**, **`4.10×` faster compute**, and **`3.49×` lower peak RSS** than `python_b3` (`360.49 MB` peak RSS).
+> **Honest reporting note on `b3`:** In `benchmarks/results.json`, `engines.rust_b3` is `null` (not embedded in the aggregated JSON). The standalone `b3` Rust scale benchmark saved in [`benchmarks/rust_scale.json`](benchmarks/rust_scale.json) and summarized in [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json) (`16` threads, same Ryzen 7 6800H Linux host) measured `44.25 ms` cold, **`41.13 ms`** warm E2E median (`39.33–41.23 ms`), **`31.25 ms`** warm compute median, and **`67.53 MB`** peak RSS — **`12.94×` faster E2E**, **`16.59×` faster compute**, and **`5.33×` lower peak RSS** than `python_b3` (`360.23 MB` peak RSS).
 
 ### Table 2 — `parity.csv` ($N = 5{,}000$) & Real CMS ACA Service Area PUF ($20{,}000$ rows)
 
 | Dataset | Host | Engine | E2E (ms) | I/O (ms) | Compute (ms) | Notes |
 |---|---|---|---:|---:|---:|---|
-| `parity.csv` ($N = 5{,}000$) | `b3` | **Rust `einavsel`** (`16` threads) | **12.51** | — | — | **6.63×** faster than `python_b3` on same host |
-| `parity.csv` ($N = 5{,}000$) | `b3` | Python (`python_b3`) | 82.96 | 2.08 | 80.89 | `engines.python_b3.parity` |
-| `parity.csv` ($N = 5{,}000$) | `m4` | Python (`python_m4`) | 36.55 | 1.00 | 35.55 | `engines.python_m4.parity` |
-| `parity.csv` ($N = 5{,}000$) | `m5` | R `4.6.2` (`r_m5`) | 281.00 | — | — | `engines.r_m5.parity_ms` |
-| `parity.csv` ($N = 5{,}000$) | `mm4` | StataNow `19.5 SE` (`stata_mm4`) | 396.00 | 200.00 | 196.00 | `engines.stata_mm4.parity_ms` |
-| CMS ACA PUF ($20{,}000$ rows) | `m5` | R `4.6.2` (`r_m5`) | 22.00 | — | — | 12-plan state-issuer pool |
-| CMS ACA PUF ($20{,}000$ rows) | `b3` | Python (`python_b3`) | 26.36 | — | — | 12-plan state-issuer pool |
-| CMS ACA PUF ($20{,}000$ rows) | `m4` | Python (`python_m4`) | 29.00 | — | — | 12-plan state-issuer pool |
-| CMS ACA PUF ($20{,}000$ rows) | `mm4` | StataNow `19.5 SE` (`stata_mm4`) | 100.00 | — | — | 12-plan state-issuer pool |
+| `parity.csv` ($N = 5{,}000$) | `b3` | **Rust `einavsel`** (`16` threads) | **5.12** | — | — | **17.37×** faster than `python_b3` on same host |
+| `parity.csv` ($N = 5{,}000$) | `b3` | Python (`python_b3`) | 88.99 | 2.09 | 86.90 | `engines.python_b3.parity` |
+| `parity.csv` ($N = 5{,}000$) | `m4` | Python (`python_m4`) | 34.89 | 1.45 | 33.44 | `engines.python_m4.parity` |
+| `parity.csv` ($N = 5{,}000$) | `m5` | R `4.6.2` (`r_m5`) | 291.00 | 7.00 | 284.00 | `engines.r_m5.parity_ms` |
+| `parity.csv` ($N = 5{,}000$) | `mm4` | StataNow `19.5 SE` (`stata_mm4`) | 398.00 | 190.00 | 208.00 | `engines.stata_mm4.parity_ms` |
+| CMS ACA PUF ($20{,}000$ rows) | `m4` | Python (`python_m4`) | 19.97 | — | — | 12-plan state-issuer pool |
+| CMS ACA PUF ($20{,}000$ rows) | `m5` | R `4.6.2` (`r_m5`) | 27.00 | — | — | 12-plan state-issuer pool |
+| CMS ACA PUF ($20{,}000$ rows) | `b3` | Python (`python_b3`) | 28.23 | — | — | 12-plan state-issuer pool |
+| CMS ACA PUF ($20{,}000$ rows) | `mm4` | StataNow `19.5 SE` (`stata_mm4`) | 127.00 | — | — | 12-plan state-issuer pool |
 
-Companion standalone Rust timing in [`benchmarks/rust_real_aca.json`](benchmarks/rust_real_aca.json) on `b3`: **`22.40 ms`** (`22.397 ms`) for the 20,000-row CMS ACA PUF aggregation and transfer simulation.
+Companion standalone Rust timing in [`benchmarks/rust_real_aca.json`](benchmarks/rust_real_aca.json) on `b3` (`16` threads): **`9.86 ms`** (`9.859 ms` E2E: `5.60 ms` I/O, `4.26 ms` compute) for the 20,000-row CMS ACA PUF aggregation and transfer simulation.
 
-**Cross-Architecture Bitwise Determinism:** Across all five Rust fleet runs (`b3` x86_64 16t, `m4` arm64 10t, `mm4` arm64 10t, `m5` arm64 10t, `ms5` arm64 18t), `scale.csv` outputs match bit-for-bit (`abs_diff = 0.00e+00`):
-- `efc.welfare_loss` = `6.860771296957225`
-- `bunching.excess_mass_b` = `6.914169244669789`
-- `bunching.se_b` = `1.222781980124827`
+**Cross-Architecture Bitwise Determinism:** Across all five Rust fleet runs (`b3` x86_64 16t in `rust_scale.json`, `m4` arm64 10t, `mm4` arm64 10t, `m5` arm64 10t, `ms5` arm64 18t), `scale.csv` outputs match bit-for-bit (`abs_diff = 0.00e+00`):
+- `efc.welfare_loss` = `6.860771296957218`
+- `efc.p_eq` = `664.1762596682836`
+- `bunching.excess_mass_b` = `6.914169244669805`
+- `bunching.se_b` = `1.222781980124831`
 
 ---
 
 ## Mathematical Formulation & Implemented Estimators
 
-Full derivations, edge-case guards, and complexity bounds live in [`docs/MATH_SPEC.md`](docs/MATH_SPEC.md).
+Full derivations, edge-case guards, and complexity bounds live in [`docs/MATH_SPEC.md`](docs/MATH_SPEC.md); practitioner diagnostics and worked Monte Carlo replication notes live in [`docs/PHD_GUIDE.md`](docs/PHD_GUIDE.md).
 
 ### 1. Einav, Finkelstein & Cullen (2010, *QJE*) & Mahoney & Weyl (2017, *REStat*)
 
@@ -119,7 +120,7 @@ By exact Frisch-Waugh-Lovell reduction, $\hat{\boldsymbol{\beta}}^{(0)}$ equals 
 
 $$\phi^* = \frac{\hat{B}^{(0)}}{S_{\text{high}} + \kappa}, \qquad \hat{B}^* = \frac{S_{\text{high}}}{S_{\text{high}} + \kappa}\hat{B}^{(0)}, \qquad \sum_{j=1}^{J} \hat{C}_j^* = \sum_{j=1}^{J} C_j$$
 
-  Agreeing with the iterative Chetty-Kleven algorithm to `1.14e-13` on `parity.csv` while requiring only a single cached QR factorization across all bootstrap replicates.
+  Agreeing with the iterative Chetty-Kleven algorithm to `2.842e-13` on `parity.csv` (`10` iterations) while requiring only a single cached QR factorization across all bootstrap replicates.
 - **Excess Mass, Elasticities & Notches:**
 
 $$\hat{b} = \frac{\hat{B}^*}{\hat{h}_0}, \qquad \Delta \hat{z}^* = \hat{b} \cdot \delta, \qquad \hat{\varepsilon}_{\text{exact}} = \frac{\ln(1 + \Delta \hat{z}^*/z^*)}{\ln(p_2 / p_1)}, \qquad \hat{\varepsilon}_{\text{linear}} = \frac{\Delta \hat{z}^*/z^*}{(p_2 - p_1)/p_1}$$
@@ -272,6 +273,8 @@ fn run_analysis(
 }
 ```
 
+For a complete worked Monte Carlo and policy replication across all four frameworks, run `cargo run --release --example phd_replication`.
+
 ---
 
 ## Foreign-Language Wrappers (Python, R & Stata)
@@ -358,23 +361,23 @@ Target tolerance: **`1e-9`** on EFC welfare loss, equilibrium price, optimal sub
 
 | Dataset & Metric | Rust Reference | vs. Python `abs_diff` | vs. R `4.6.2` `abs_diff` | vs. StataNow `19.5 SE` `abs_diff` |
 |---|---:|---:|---:|---:|
-| `parity.efc_2sls.welfare_loss` | `7.56932337239764` | `6.395e-14` | `1.705e-13` | `1.044e-12` |
-| `parity.efc_2sls.p_eq` | `661.869260419805` | `1.137e-12` | `1.592e-12` | `3.411e-13` |
-| `parity.efc_2sls.optimal_subsidy` | `129.946234802321` | `5.116e-13` | `1.478e-12` | `8.811e-12` |
-| `parity.bunching.excess_mass_b` | `6.41855081759624` | `7.105e-15` | `7.105e-15` | `9.770e-15` |
-| `parity.bunching.elasticity_exact` | `0.087120757025341` | `1.388e-16` | `1.388e-16` | `0.000e+00` |
-| `scale.efc_2sls.welfare_loss` ($N = 100{,}000$) | `6.860771296957225` | `2.103e-12` | `2.089e-12` | `3.492e-11` |
-| `scale.efc_2sls.p_eq` ($N = 100{,}000$) | `664.176259668284` | `5.798e-12` | `2.274e-12` | `5.224e-10` |
-| `scale.bunching.excess_mass_b` ($N = 100{,}000$) | `6.914169244669789` | `1.688e-14` | `9.770e-15` | `6.217e-15` |
-| Analytic identities (`102` scalars max) | — | `4.657e-10` | `4.657e-10` | `6.912e-11` |
+| `parity.efc_2sls.welfare_loss` | `7.5693233723976405` | `6.395e-14` | `1.705e-13` | `1.044e-12` |
+| `parity.efc_2sls.p_eq` | `661.869260419805` | `1.251e-12` | `1.705e-12` | `4.547e-13` |
+| `parity.efc_2sls.optimal_subsidy` | `129.9462348023207` | `7.390e-13` | `1.705e-12` | `8.583e-12` |
+| `parity.bunching.excess_mass_b` | `6.418550817596241` | `7.105e-15` | `7.105e-15` | `9.770e-15` |
+| `parity.bunching.elasticity_exact` | `0.08712075702534096` | `1.388e-16` | `1.388e-16` | `0.000e+00` |
+| `scale.efc_2sls.welfare_loss` ($N = 100{,}000$) | `6.860771296957218` | `2.110e-12` | `2.096e-12` | `3.491e-11` |
+| `scale.efc_2sls.p_eq` ($N = 100{,}000$) | `664.1762596682836` | `5.798e-12` | `2.274e-12` | `5.224e-10` |
+| `scale.bunching.excess_mass_b` ($N = 100{,}000$) | `6.914169244669805` | `8.882e-16` | `6.217e-15` | `2.220e-14` |
+| Analytic identities (`102` scalars max) | — | `8.382e-09` | `8.382e-09` | `8.382e-09` |
 
-Additional checks from `benchmarks/results.json`:
+Additional checks from [`benchmarks/results.json`](benchmarks/results.json) and [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json):
 
 - **StataNow native command checks (`stata_builtin_checks`):** `ivregress_vs_mata_max_diff = 6.461e-09`, `regress_ols_vs_mata_max_diff = 1.478e-12`, `regress_bunching_vs_mata_max_diff = 1.776e-15`.
-- **Real CMS ACA Service Area PUF ($20{,}000$ rows):** `state_avg_premium`, `adjusted_premium_base`, and `hcrp_charge_rate` agree with `0.000e+00` diff across Rust, Python, R `4.6.2`, and StataNow `19.5 SE`. Risk-adjustment zero-sum residual is `-1.190e-09` (Rust, R `4.6.2`, StataNow `19.5 SE`) vs. `4.031e-08` (Python).
-- **Exact-stream bootstrap SE parity** ([`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), **`287 / 287`** checks passing within `1e-9`, overall `max_rel_diff = 5.82e-11`):
-  - `parity.efc_2sls_boot_exact_stream.welfare_loss_boot_se`: `1.1022590098970275` vs. `1.1022590098970262` (`abs_diff = 1.332e-15`).
-  - `parity.bunching_boot_exact_stream.se_b`: `1.2940537546388602` vs. `1.2940537546388635` (`abs_diff = 3.331e-15`).
+- **Real CMS ACA Service Area PUF ($20{,}000$ rows):** `state_avg_premium = 410.3978916907813`, `adjusted_premium_base = 352.9421868540719`, and `hcrp_charge_rate = 0.004968172429684135` agree with `0.000e+00` diff across Rust, Python, R `4.6.2`, and StataNow `19.5 SE`. Risk-adjustment zero-sum residual is `4.031e-08` (Rust & Python) vs. `-1.190e-09` (R `4.6.2` & StataNow `19.5 SE`).
+- **Exact-stream bootstrap SE parity** ([`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), **`287 / 287`** checks passing within `1e-9` relative/absolute gate, overall `max_abs_diff = 2.533e-07` on `first_stage_f` $\approx 9.2 \times 10^6$, overall `max_rel_diff = 2.910e-11`):
+  - `parity.efc_2sls_boot_exact_stream.welfare_loss_boot_se`: `1.102259009897037` (Rust) vs. `1.1022590098970262` (Python, `abs_diff = 1.088e-14`, `rel_diff = 9.871e-15`).
+  - `parity.bunching_boot_exact_stream.se_b`: `1.2940537546388624` (Rust) vs. `1.2940537546388635` (Python, `abs_diff = 1.110e-15`, `rel_diff = 8.579e-16`).
 - **Independent native PRNG stream bootstrap SEs** (expected $O(1/\sqrt{2B})$ Monte Carlo variation across Xoshiro256\*\*, PCG64, Mersenne-Twister, and MT64):
   - `parity.csv` bunching `se_b` ($B = 500$): `1.2941` (Rust), `1.1877` (Python), `1.3012` (R `4.6.2`), `1.2586` (StataNow `19.5 SE`).
   - `scale.csv` bunching `se_b` ($B = 500$): `1.2228` (Rust), `1.1842` (Python), `1.2829` (R `4.6.2`), `1.2035` (StataNow `19.5 SE`).
@@ -389,7 +392,7 @@ bash scripts/verify.sh
 1. Zero `.github/workflows/` files exist (CI is 100% local).
 2. `cargo fmt --all -- --check`
 3. `cargo clippy --workspace --all-targets -- -D warnings`
-4. `cargo test --workspace --release` (62 tests: 5 CLI, 16 core verification, 41 integration including adversarial Stage 7 regressions).
+4. `cargo test --workspace --release` (63 tests: 5 CLI, 17 core verification, 41 integration including adversarial Stage 7 regressions).
 
 See [`docs/AUDIT_REPORT.md`](docs/AUDIT_REPORT.md) for the full numerical/econometric audit log and [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md) for dataset provenance.
 
@@ -397,13 +400,13 @@ See [`docs/AUDIT_REPORT.md`](docs/AUDIT_REPORT.md) for the full numerical/econom
 
 ## Honest Limitations & Engineering Notes
 
-- **Where Rust wins most vs. where margins narrow:** Speedups are largest against interpreted/scripted econometrics stacks — **`24.84×–28.61×`** vs. StataNow `19.5 SE` and **`9.21×–11.16×`** vs. R `4.6.2` at $N = 100{,}000$, and **`6.63×`** vs. Python at $N = 5{,}000$. Against vectorized NumPy at $N = 100{,}000$, the margin narrows to **`3.30×–3.80×`** (`m4`) / **`3.34×–4.10×`** (`b3` companion) because NumPy dispatches dense matrix kernels to C/BLAS; Rust still leads via cached zero-allocation QR reuse, parallel bootstrap loops, and **`3.49×` lower peak RSS** (`103.36 MB` vs. `360.49 MB` on `b3`).
-- **CSV-bound workloads:** On the 20,000-row real CMS ACA Service Area PUF (`real_aca_puf`), Rust (`22.40 ms` on `b3`) is essentially tied with C-backed CSV parsers (`r_m5`: `22.00 ms`, `python_b3`: `26.36 ms`).
-- **Single-core vs. multi-core scaling:** Bootstrap/permutation replicates, structural MLE log-likelihood sums, and ACA equilibrium iterations parallelize cleanly across `std::thread::scope`. CSV parsing, histogram binning, and single-pass QR remain single-threaded (a ~12–36 ms floor at $N = 100{,}000$), giving sublinear scaling beyond 10–16 threads at that sample size.
+- **Where Rust wins most vs. where margins narrow:** Speedups are largest against interpreted/scripted econometrics stacks — **`84.79×–92.74×`** vs. StataNow `19.5 SE` and **`32.24×–36.56×`** vs. R `4.6.2` at $N = 100{,}000$, and **`17.37×`** vs. Python on `parity.csv` ($N = 5{,}000$). Against vectorized NumPy at $N = 100{,}000$, the margin is **`8.93×–10.14×`** (`m4`) / **`12.94×–16.59×`** (`b3` companion) because NumPy dispatches dense matrix kernels to C/BLAS; Rust still leads via zero-allocation cached QR reuse, parallel bootstrap loops, and **`5.33×` lower peak RSS** (`67.53 MB` vs. `360.23 MB` on `b3`).
+- **CSV-bound workloads:** On the 20,000-row real CMS ACA Service Area PUF (`real_aca_puf`), Rust (`9.86 ms` on `b3`, including `5.60 ms` CSV I/O) is roughly **`2.0×–2.9×`** faster than Python/R (`19.97–28.23 ms`) and **`12.9×`** faster than StataNow `19.5 SE` (`127.00 ms`), bounded largely by sequential CSV parsing.
+- **Single-core vs. multi-core scaling:** Bootstrap/permutation replicates, structural MLE log-likelihood sums, and ACA equilibrium iterations parallelize cleanly across `std::thread::scope`. At $N = 100{,}000$, measured multi-thread scaling across hosts is **`2.40×–3.83×`** E2E (**`2.57×–4.42×`** compute) going from 1 thread (`55.08–98.87 ms` E2E) to 10–18 threads (`14.37–41.13 ms` E2E), because CSV parsing, histogram binning, and single-pass QR remain single-threaded.
 - **Real CMS ACA file scope:** `aca_marketplace_puf_real.csv` is CMS's Service Area PUF (county/issuer footprint records, without individual enrollee premiums, claims, or HHS-HCC PLRS scores). `estimate --mode aca` constructs a deterministic 12-plan state-issuer pool weighted by real county/service-area footprints; see [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md).
 - **Structural MLE cost:** Bivariate Gauss-Hermite MLE in `moral_hazard` scales as $O\big(\frac{N}{T} M^2 J S M_\lambda\big)$ per BFGS likelihood evaluation and is substantially heavier than the closed-form EFC/bunching benchmarks.
 - **Guarded edge cases:** `einavsel-core` returns explicit `EinavselError` values (never silent NaNs or zeros) on upward-sloping demand ($\hat{\beta}_D \ge 0$), rank-deficient instruments, zero/full enrollment, non-positive counterfactual density $\hat{h}_0 \le 0$, fixed-point singularity ($S_{\text{high}} + \kappa \le 0$), and extreme non-convex holes where $1 + \Delta \hat{z}^*/z^* \le 0$.
-- **Benchmark JSON quirks:** `engines.rust_b3` is `null` in `benchmarks/results.json` (companion `b3` run resides in `benchmarks/rust_scale.json`). In `engines.python_m4`, `peak_rss_mb` reads `397728.0` because macOS `ru_maxrss` reports bytes rather than KiB (~`388.4 MB` when divided by $1024^2$).
+- **Benchmark JSON quirks:** `engines.rust_b3` is `null` in `benchmarks/results.json` (companion `b3` runs reside in [`benchmarks/rust_scale.json`](benchmarks/rust_scale.json) and [`benchmarks/rust_real_aca.json`](benchmarks/rust_real_aca.json)). In `engines.python_m4`, `peak_rss_mb` reads `387232.0` because macOS `ru_maxrss` reports bytes rather than KiB (`378.16 MiB` when divided by $1024$).
 
 ---
 
@@ -432,8 +435,11 @@ einavsel-rs/
 │       └── tests/cli_tests.rs
 ├── docs/
 │   ├── MATH_SPEC.md            # Complete mathematical derivations & edge cases
+│   ├── PHD_GUIDE.md            # Practitioner guide, identification assumptions & diagnostics
 │   ├── AUDIT_REPORT.md         # Stage 7 adversarial numerical & fairness audit
 │   └── DATA_PROVENANCE.md      # $REAL_DATA_DIR & synthetic DGP documentation
+├── examples/
+│   └── phd_replication.rs      # Worked Monte Carlo & policy replication across all 4 frameworks
 ├── wrappers/
 │   ├── python/einavsel_py.py   # Zero-extra-crate Python + NumPy wrapper & doctests
 │   ├── r/einavsel.R            # R wrapper (`data.table::fwrite` + base-R JSON parser)

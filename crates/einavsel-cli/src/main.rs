@@ -981,21 +981,14 @@ fn try_parse_bunching_input(
         }
     });
     if let Some(col_name) = s_col {
-        let raw = table.column_str(col_name).map_err(|e| e.to_string())?;
-        let smry_cat = table.column_str("smry_ctgry").ok();
-        let mut vals = Vec::with_capacity(raw.len());
-        for (idx, s) in raw.iter().enumerate() {
-            if let Some(ref cats) = smry_cat {
-                if !cats[idx].eq_ignore_ascii_case("PROVIDER") {
-                    continue;
-                }
-            }
-            if let Ok(v) = s.parse::<f64>() {
-                if v.is_finite() && v >= 0.0 {
-                    vals.push(v);
-                }
-            }
-        }
+        let filter = if table.column_index("smry_ctgry").is_ok() {
+            Some(("smry_ctgry", "PROVIDER"))
+        } else {
+            None
+        };
+        let vals = table
+            .column_f64_nonneg_filtered(col_name, filter)
+            .map_err(|e| e.to_string())?;
         if vals.len() >= 20 {
             return Ok(Some(BunchingInput::Spending(vals)));
         }
@@ -1410,14 +1403,20 @@ fn run_models_on_table(
                             opts.window_max.unwrap_or(4000.0),
                         )
                     } else {
-                        let mut sorted = spending.clone();
-                        sorted.sort_by(f64::total_cmp);
-                        let n_s = sorted.len();
-                        let q_at = |p: f64| -> f64 {
+                        let mut buf = spending.clone();
+                        let n_s = buf.len();
+                        let mut q_at = |p: f64| -> f64 {
                             let h = p * ((n_s - 1) as f64);
                             let lo = h.floor() as usize;
                             let hi = h.ceil() as usize;
-                            sorted[lo] + (h - (lo as f64)) * (sorted[hi] - sorted[lo])
+                            buf.select_nth_unstable_by(lo, f64::total_cmp);
+                            let v_lo = buf[lo];
+                            if hi == lo {
+                                v_lo
+                            } else {
+                                let v_hi = buf[hi..].iter().copied().fold(f64::INFINITY, f64::min);
+                                v_lo + (h - (lo as f64)) * (v_hi - v_lo)
+                            }
                         };
                         (q_at(0.05), q_at(0.50), q_at(0.95))
                     };
@@ -1832,6 +1831,57 @@ fn cmd_bench(opts: &CliOptions) -> Result<(), String> {
     let mean_ms = wf.mean().map_err(|e| e.to_string())?;
     let warm_compute_median_ms = quantile(&warm_compute_ms, 0.5).map_err(|e| e.to_string())?;
 
+    // Measure 1-thread vs N-thread scaling on the same warm CSV workload.
+    let n_threads = effective_threads(opts.threads);
+    let (t1_median_ms, t1_compute_median_ms) = if n_threads == 1 {
+        (median_ms, warm_compute_median_ms)
+    } else {
+        let mut opts_t1 = opts.clone();
+        opts_t1.threads = 1;
+        let mut t1_e2e = Vec::with_capacity(opts.runs);
+        let mut t1_comp = Vec::with_capacity(opts.runs);
+        for _ in 0..opts.runs {
+            let te = Instant::now();
+            let tbl =
+                CsvTable::from_path(input).map_err(|e| format!("failed to read `{input}`: {e}"))?;
+            let tc = Instant::now();
+            let _ = run_models_on_table(&tbl, &opts_t1, 200, 500, false)?;
+            t1_comp.push(tc.elapsed().as_secs_f64() * 1000.0);
+            t1_e2e.push(te.elapsed().as_secs_f64() * 1000.0);
+        }
+        (
+            quantile(&t1_e2e, 0.5).map_err(|e| e.to_string())?,
+            quantile(&t1_comp, 0.5).map_err(|e| e.to_string())?,
+        )
+    };
+    let threads_scaling = JsonValue::Object(vec![
+        (
+            String::from("threads_1_ms"),
+            JsonValue::Number(t1_median_ms),
+        ),
+        (
+            String::from("threads_n"),
+            JsonValue::Integer(n_threads as i64),
+        ),
+        (String::from("threads_n_ms"), JsonValue::Number(median_ms)),
+        (
+            String::from("threads_1_compute_ms"),
+            JsonValue::Number(t1_compute_median_ms),
+        ),
+        (
+            String::from("threads_n_compute_ms"),
+            JsonValue::Number(warm_compute_median_ms),
+        ),
+        (
+            String::from("speedup_1_to_n_x"),
+            JsonValue::Number(t1_median_ms / median_ms.max(1e-9)),
+        ),
+        (
+            String::from("compute_speedup_1_to_n_x"),
+            JsonValue::Number(t1_compute_median_ms / warm_compute_median_ms.max(1e-9)),
+        ),
+    ]);
+
     let mut payload = vec![
         (
             String::from("command"),
@@ -1844,12 +1894,16 @@ fn cmd_bench(opts: &CliOptions) -> Result<(), String> {
         ),
         (
             String::from("threads"),
-            JsonValue::Integer(effective_threads(opts.threads) as i64),
+            JsonValue::Integer(n_threads as i64),
         ),
         (String::from("runs"), JsonValue::Integer(opts.runs as i64)),
         (
             String::from("n_rows"),
             JsonValue::Integer(table.num_rows() as i64),
+        ),
+        (
+            String::from("scale_ms_median"),
+            JsonValue::Number(median_ms),
         ),
         (String::from("cold_ms"), JsonValue::Number(cold_ms)),
         (String::from("cold_io_ms"), JsonValue::Number(cold_io_ms)),
@@ -1870,6 +1924,7 @@ fn cmd_bench(opts: &CliOptions) -> Result<(), String> {
         (String::from("min_ms"), JsonValue::Number(min_ms)),
         (String::from("max_ms"), JsonValue::Number(max_ms)),
         (String::from("mean_ms"), JsonValue::Number(mean_ms)),
+        (String::from("threads_scaling"), threads_scaling),
     ];
     payload.extend(key_entries);
 

@@ -9,7 +9,9 @@ use std::thread;
 
 use crate::error::{EinavselError, Result};
 use crate::linalg::{dot_unrolled4_raw, Matrix};
-use crate::optim::{bfgs_minimize, central_diff_gradient, central_diff_hessian, BfgsConfig};
+use crate::optim::{
+    bfgs_minimize_into, central_diff_gradient_into, central_diff_hessian_mut, BfgsConfig,
+};
 use crate::stats::{
     gauss_hermite_normal, log_sum_exp, neumaier_sum, normal_cdf, normal_two_sided_p,
 };
@@ -1005,21 +1007,29 @@ impl ParamMapping {
         u
     }
 
-    fn unpack_all(&self, u: &[f64]) -> (MoralHazardParams, Vec<f64>, Vec<f64>) {
+    /// Unpack unconstrained vector `u` into preallocated `params`, `beta_lambda`, `beta_omega`
+    /// without allocating any heap vectors.
+    fn unpack_into(
+        &self,
+        u: &[f64],
+        params: &mut MoralHazardParams,
+        beta_lambda: &mut [f64],
+        beta_omega: &mut [f64],
+    ) {
         let mut idx = 0usize;
-        let mu_lambda = u[idx];
+        params.mu_lambda = u[idx];
         idx += 1;
-        let sigma_lambda = u[idx].clamp(-12.0, 4.0).exp();
+        params.sigma_lambda = u[idx].clamp(-12.0, 4.0).exp();
         idx += 1;
-        let mu_omega = u[idx];
+        params.mu_omega = u[idx];
         idx += 1;
-        let sigma_omega = u[idx].clamp(-12.0, 4.0).exp();
+        params.sigma_omega = u[idx].clamp(-12.0, 4.0).exp();
         idx += 1;
-        let rho_lambda_omega = 0.9999 * u[idx].clamp(-8.0, 8.0).tanh();
+        params.rho_lambda_omega = 0.9999 * u[idx].clamp(-8.0, 8.0).tanh();
         idx += 1;
-        let sigma_shock = u[idx].clamp(-12.0, 4.0).exp();
+        params.sigma_shock = u[idx].clamp(-12.0, 4.0).exp();
         idx += 1;
-        let zero_spend_prob = if self.estimate_zero_prob {
+        params.zero_spend_prob = if self.estimate_zero_prob {
             let v = u[idx].clamp(-18.0, 18.0);
             idx += 1;
             if v >= 0.0 {
@@ -1031,46 +1041,47 @@ impl ParamMapping {
         } else {
             self.fixed_zero_prob
         };
-        let risk_aversion = if self.estimate_risk_aversion {
+        params.risk_aversion = if self.estimate_risk_aversion {
             let v = u[idx].clamp(-20.0, 4.0).exp();
             idx += 1;
             v
         } else {
             self.fixed_risk_aversion
         };
-        let choice_scale = u[idx].clamp(-10.0, 12.0).exp();
+        params.choice_scale = u[idx].clamp(-10.0, 12.0).exp();
         idx += 1;
-        let mut plan_fixed_effects = vec![0.0; self.n_plans];
-        for slot in &mut plan_fixed_effects[1..self.n_plans] {
+        params.plan_fixed_effects[0] = 0.0;
+        for slot in &mut params.plan_fixed_effects[1..self.n_plans] {
             *slot = u[idx];
             idx += 1;
         }
-        let mut beta_lambda = Vec::with_capacity(self.n_cov);
-        for _ in 0..self.n_cov {
-            beta_lambda.push(u[idx].clamp(-10.0, 10.0));
+        for slot in beta_lambda.iter_mut().take(self.n_cov) {
+            *slot = u[idx].clamp(-10.0, 10.0);
             idx += 1;
         }
-        let mut beta_omega = Vec::with_capacity(self.n_cov);
-        for _ in 0..self.n_cov {
-            beta_omega.push(u[idx].clamp(-10.0, 10.0));
+        for slot in beta_omega.iter_mut().take(self.n_cov) {
+            *slot = u[idx].clamp(-10.0, 10.0);
             idx += 1;
         }
-        (
-            MoralHazardParams {
-                mu_lambda,
-                sigma_lambda,
-                mu_omega,
-                sigma_omega,
-                rho_lambda_omega,
-                sigma_shock,
-                zero_spend_prob,
-                risk_aversion,
-                choice_scale,
-                plan_fixed_effects,
-            },
-            beta_lambda,
-            beta_omega,
-        )
+    }
+
+    fn unpack_all(&self, u: &[f64]) -> (MoralHazardParams, Vec<f64>, Vec<f64>) {
+        let mut params = MoralHazardParams {
+            mu_lambda: 0.0,
+            sigma_lambda: 1.0,
+            mu_omega: 0.0,
+            sigma_omega: 1.0,
+            rho_lambda_omega: 0.0,
+            sigma_shock: 1.0,
+            zero_spend_prob: self.fixed_zero_prob,
+            risk_aversion: self.fixed_risk_aversion,
+            choice_scale: 1.0,
+            plan_fixed_effects: vec![0.0; self.n_plans],
+        };
+        let mut beta_lambda = vec![0.0; self.n_cov];
+        let mut beta_omega = vec![0.0; self.n_cov];
+        self.unpack_into(u, &mut params, &mut beta_lambda, &mut beta_omega);
+        (params, beta_lambda, beta_omega)
     }
 
     /// Structural parameter values in the exact order corresponding to `u` and `std_errors`.
@@ -1143,27 +1154,85 @@ fn demean_mh_covariates(cov: &Option<Matrix>) -> Result<Option<Matrix>> {
     Ok(Some(out))
 }
 
-/// Evaluate per-enrollee marginal log-likelihood vector $\{\ell_i(\boldsymbol{\Theta})\}_{i=1}^N$
-/// using $M \times M$ Gauss-Hermite quadrature and `std::thread::scope`.
+/// Reusable scratch buffers for zero-allocation structural MLE log-likelihood evaluation.
+struct MleEvalScratch {
+    params: MoralHazardParams,
+    beta_lambda: Vec<f64>,
+    beta_omega: Vec<f64>,
+    grid_log_mu_shift: Vec<f64>,
+    grid_omega: Vec<f64>,
+    grid_log_w: Vec<f64>,
+    grid_log_pchoice: Vec<f64>,
+    ce_buf: Vec<f64>,
+    ce_ws: CeWorkspace,
+    shift_lam: Vec<f64>,
+    shift_om: Vec<f64>,
+    ll_vec: Vec<f64>,
+    terms: Vec<f64>,
+    smooth_terms: Vec<f64>,
+    grad_work: Vec<f64>,
+}
+
+impl MleEvalScratch {
+    fn new(
+        n: usize,
+        j_plans: usize,
+        n_cov: usize,
+        dim: usize,
+        lat_order: usize,
+        shock_order: usize,
+    ) -> Self {
+        let m2 = lat_order * lat_order;
+        Self {
+            params: MoralHazardParams {
+                mu_lambda: 0.0,
+                sigma_lambda: 1.0,
+                mu_omega: 0.0,
+                sigma_omega: 1.0,
+                rho_lambda_omega: 0.0,
+                sigma_shock: 1.0,
+                zero_spend_prob: 0.0,
+                risk_aversion: 0.0,
+                choice_scale: 1.0,
+                plan_fixed_effects: vec![0.0; j_plans],
+            },
+            beta_lambda: vec![0.0; n_cov],
+            beta_omega: vec![0.0; n_cov],
+            grid_log_mu_shift: vec![0.0; m2],
+            grid_omega: vec![0.0; m2],
+            grid_log_w: vec![0.0; m2],
+            grid_log_pchoice: vec![0.0; m2 * j_plans],
+            ce_buf: vec![0.0; j_plans],
+            ce_ws: CeWorkspace::new(shock_order),
+            shift_lam: if n_cov > 0 { vec![0.0; n] } else { Vec::new() },
+            shift_om: if n_cov > 0 { vec![0.0; n] } else { Vec::new() },
+            ll_vec: vec![0.0; n],
+            terms: vec![0.0; m2],
+            smooth_terms: Vec::with_capacity(shock_order + 1),
+            grad_work: vec![0.0; dim],
+        }
+    }
+}
+
+/// Evaluate per-enrollee marginal log-likelihood vector into `scratch.ll_vec`
+/// using precompiled plans and `MleEvalScratch` (eliminating per-evaluation heap allocations).
 #[allow(clippy::too_many_arguments)]
-fn eval_individual_log_likelihoods(
+fn eval_individual_log_likelihoods_into(
     data: &MoralHazardDataset,
+    compiled_plans: &[CompiledPlan],
     demeaned_cov: &Option<Matrix>,
-    params: &MoralHazardParams,
-    beta_lambda: &[f64],
-    beta_omega: &[f64],
     config: &MoralHazardConfig,
     lat_nodes: &[f64],
     lat_weights: &[f64],
     shock_nodes: &[f64],
     shock_weights: &[f64],
-) -> Result<Vec<f64>> {
+    scratch: &mut MleEvalScratch,
+) -> Result<()> {
     let m = lat_nodes.len();
     let m2 = m * m;
-    let j_plans = data.plans.len();
+    let j_plans = compiled_plans.len();
     let n = data.chosen_plan.len();
-    let compiled_plans: Vec<CompiledPlan> =
-        data.plans.iter().map(CompiledPlan::from_plan).collect();
+    let params = &scratch.params;
 
     let chol_22 = (1.0 - params.rho_lambda_omega * params.rho_lambda_omega)
         .max(1e-12)
@@ -1179,15 +1248,15 @@ fn eval_individual_log_likelihoods(
         let k_cov = x_mat.cols();
         if k_cov > 0 {
             let x_data = x_mat.as_slice();
-            let mut shift_lam = vec![0.0_f64; n];
-            let mut shift_om = vec![0.0_f64; n];
             for i in 0..n {
                 let x_row = &x_data[i * k_cov..(i + 1) * k_cov];
-                shift_lam[i] = dot_unrolled4_raw(x_row, beta_lambda);
-                shift_om[i] = dot_unrolled4_raw(x_row, beta_omega);
+                scratch.shift_lam[i] = dot_unrolled4_raw(x_row, &scratch.beta_lambda);
+                scratch.shift_om[i] = dot_unrolled4_raw(x_row, &scratch.beta_omega);
             }
 
             let eval_one = |i: usize,
+                            shift_l: f64,
+                            shift_o: f64,
                             terms: &mut [f64],
                             ce_buf: &mut [f64],
                             ce_ws: &mut CeWorkspace,
@@ -1196,8 +1265,8 @@ fn eval_individual_log_likelihoods(
                 let plan_idx = data.chosen_plan[i];
                 let plan = &compiled_plans[plan_idx];
                 let spend = data.spending[i];
-                let base_l = params.mu_lambda + shift_lam[i];
-                let base_o = params.mu_omega + shift_om[i];
+                let base_l = params.mu_lambda + shift_l;
+                let base_o = params.mu_omega + shift_o;
                 for a in 0..m {
                     let za = lat_nodes[a];
                     let wa = lat_weights[a];
@@ -1256,23 +1325,28 @@ fn eval_individual_log_likelihoods(
                 config.num_threads.min(n).max(1)
             };
 
-            let mut ll_vec = vec![0.0_f64; n];
             if n_threads <= 1 || n < 32 {
-                let mut terms = vec![0.0_f64; m2];
-                let mut ce_buf = vec![0.0_f64; j_plans];
-                let mut ce_ws = CeWorkspace::new(shock_nodes.len());
-                let mut smooth_terms = Vec::with_capacity(shock_nodes.len() + 1);
-                for (i, slot) in ll_vec.iter_mut().enumerate() {
-                    *slot = eval_one(i, &mut terms, &mut ce_buf, &mut ce_ws, &mut smooth_terms)?;
+                for i in 0..n {
+                    scratch.ll_vec[i] = eval_one(
+                        i,
+                        scratch.shift_lam[i],
+                        scratch.shift_om[i],
+                        &mut scratch.terms,
+                        &mut scratch.ce_buf,
+                        &mut scratch.ce_ws,
+                        &mut scratch.smooth_terms,
+                    )?;
                 }
-                return Ok(ll_vec);
+                return Ok(());
             }
 
             let chunk_size = n.div_ceil(n_threads);
             let mut err_flag: Option<String> = None;
+            let shift_lam_ref = &scratch.shift_lam;
+            let shift_om_ref = &scratch.shift_om;
             thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(n_threads);
-                for (t_idx, chunk) in ll_vec.chunks_mut(chunk_size).enumerate() {
+                for (t_idx, chunk) in scratch.ll_vec.chunks_mut(chunk_size).enumerate() {
                     let start = t_idx * chunk_size;
                     handles.push(scope.spawn(move || -> Result<()> {
                         let mut terms = vec![0.0_f64; m2];
@@ -1280,8 +1354,11 @@ fn eval_individual_log_likelihoods(
                         let mut ce_ws = CeWorkspace::new(shock_nodes.len());
                         let mut smooth_terms = Vec::with_capacity(shock_nodes.len() + 1);
                         for (off, slot) in chunk.iter_mut().enumerate() {
+                            let idx = start + off;
                             *slot = eval_one(
-                                start + off,
+                                idx,
+                                shift_lam_ref[idx],
+                                shift_om_ref[idx],
                                 &mut terms,
                                 &mut ce_buf,
                                 &mut ce_ws,
@@ -1313,18 +1390,11 @@ fn eval_individual_log_likelihoods(
                     msg,
                 ));
             }
-            return Ok(ll_vec);
+            return Ok(());
         }
     }
 
-    // Precompute latent grid (log_mu_shift, omega, log_weight, log_choice_prob[0..J]).
-    let mut grid_log_mu_shift = Vec::with_capacity(m2);
-    let mut grid_omega = Vec::with_capacity(m2);
-    let mut grid_log_w = Vec::with_capacity(m2);
-    let mut grid_log_pchoice = vec![0.0_f64; m2 * j_plans];
-    let mut ce_buf = vec![0.0_f64; j_plans];
-    let mut ce_ws = CeWorkspace::new(shock_nodes.len());
-
+    // Precompute latent grid into preallocated scratch slices (zero allocations).
     for a in 0..m {
         let za = lat_nodes[a];
         let wa = lat_weights[a];
@@ -1340,9 +1410,9 @@ fn eval_individual_log_likelihoods(
             let mu_l = log_mu_l.exp();
             let om = log_om.exp();
 
-            grid_log_mu_shift.push(log_mu_l - half_sig2);
-            grid_omega.push(om);
-            grid_log_w.push((wa * wb).ln());
+            scratch.grid_log_mu_shift[g_idx] = log_mu_l - half_sig2;
+            scratch.grid_omega[g_idx] = om;
+            scratch.grid_log_w[g_idx] = (wa * wb).ln();
 
             for j in 0..j_plans {
                 let ce = plan_ce_compiled_ws(
@@ -1354,13 +1424,13 @@ fn eval_individual_log_likelihoods(
                     params.risk_aversion,
                     shock_nodes,
                     shock_weights,
-                    &mut ce_ws,
+                    &mut scratch.ce_ws,
                 )?;
-                ce_buf[j] = (ce + params.plan_fixed_effects[j]) / params.choice_scale;
+                scratch.ce_buf[j] = (ce + params.plan_fixed_effects[j]) / params.choice_scale;
             }
-            let denom = log_sum_exp(&ce_buf)?;
+            let denom = log_sum_exp(&scratch.ce_buf)?;
             for j in 0..j_plans {
-                grid_log_pchoice[g_idx * j_plans + j] = ce_buf[j] - denom;
+                scratch.grid_log_pchoice[g_idx * j_plans + j] = scratch.ce_buf[j] - denom;
             }
         }
     }
@@ -1374,51 +1444,50 @@ fn eval_individual_log_likelihoods(
         config.num_threads.min(n).max(1)
     };
 
-    let mut ll_vec = vec![0.0_f64; n];
     if n_threads <= 1 || n < 128 {
-        let mut terms = vec![0.0_f64; m2];
-        let mut smooth_terms = Vec::with_capacity(shock_nodes.len() + 1);
         for i in 0..n {
             let plan_idx = data.chosen_plan[i];
             let plan = &compiled_plans[plan_idx];
             let spend = data.spending[i];
             for g in 0..m2 {
-                let lp_choice = grid_log_pchoice[g * j_plans + plan_idx];
+                let lp_choice = scratch.grid_log_pchoice[g * j_plans + plan_idx];
                 let lp_spend = log_spending_likelihood_compiled(
                     plan,
                     spend,
-                    grid_log_mu_shift[g],
+                    scratch.grid_log_mu_shift[g],
                     params.sigma_shock,
                     inv_sig,
                     log_pos_over_sig,
                     params.zero_spend_prob,
-                    grid_omega[g],
+                    scratch.grid_omega[g],
                     config.spending_smooth_sd,
                     shock_nodes,
                     shock_weights,
-                    &mut smooth_terms,
+                    &mut scratch.smooth_terms,
                 )?;
-                terms[g] = grid_log_w[g] + lp_choice + lp_spend;
+                scratch.terms[g] = scratch.grid_log_w[g] + lp_choice + lp_spend;
             }
-            ll_vec[i] = log_sum_exp(&terms)?;
+            scratch.ll_vec[i] = log_sum_exp(&scratch.terms)?;
         }
-        return Ok(ll_vec);
+        return Ok(());
     }
 
     let chunk_size = n.div_ceil(n_threads);
     let mut err_flag: Option<String> = None;
 
+    let g_lms = &scratch.grid_log_mu_shift;
+    let g_om = &scratch.grid_omega;
+    let g_lw = &scratch.grid_log_w;
+    let g_lp = &scratch.grid_log_pchoice;
+    let sigma_shock = params.sigma_shock;
+    let zero_spend_prob = params.zero_spend_prob;
+
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n_threads);
-        let plans_ref = &compiled_plans;
         let chosen_ref = &data.chosen_plan;
         let spend_ref = &data.spending;
-        let g_lms = &grid_log_mu_shift;
-        let g_om = &grid_omega;
-        let g_lw = &grid_log_w;
-        let g_lp = &grid_log_pchoice;
 
-        for (t_idx, chunk) in ll_vec.chunks_mut(chunk_size).enumerate() {
+        for (t_idx, chunk) in scratch.ll_vec.chunks_mut(chunk_size).enumerate() {
             let start = t_idx * chunk_size;
             handles.push(scope.spawn(move || -> Result<()> {
                 let mut terms = vec![0.0_f64; m2];
@@ -1426,7 +1495,7 @@ fn eval_individual_log_likelihoods(
                 for (off, slot) in chunk.iter_mut().enumerate() {
                     let i = start + off;
                     let plan_idx = chosen_ref[i];
-                    let plan = &plans_ref[plan_idx];
+                    let plan = &compiled_plans[plan_idx];
                     let spend = spend_ref[i];
                     for g in 0..m2 {
                         let lp_choice = g_lp[g * j_plans + plan_idx];
@@ -1434,10 +1503,10 @@ fn eval_individual_log_likelihoods(
                             plan,
                             spend,
                             g_lms[g],
-                            params.sigma_shock,
+                            sigma_shock,
                             inv_sig,
                             log_pos_over_sig,
-                            params.zero_spend_prob,
+                            zero_spend_prob,
                             g_om[g],
                             config.spending_smooth_sd,
                             shock_nodes,
@@ -1475,7 +1544,7 @@ fn eval_individual_log_likelihoods(
             msg,
         ));
     }
-    Ok(ll_vec)
+    Ok(())
 }
 
 /// Estimate the EFRSC (2013, AER) structural selection-on-moral-hazard model by bivariate
@@ -1509,32 +1578,36 @@ pub fn estimate_moral_hazard_mle(
     let (lat_nodes, lat_weights) = gauss_hermite_normal(config.gh_order_latent)?;
     let (shock_nodes, shock_weights) = gauss_hermite_normal(config.gh_order_shock)?;
     let demeaned_cov = demean_mh_covariates(&data.covariates)?;
+    let compiled_plans: Vec<CompiledPlan> =
+        data.plans.iter().map(CompiledPlan::from_plan).collect();
 
     let mapping = ParamMapping::from_initial(initial, data);
     let u0 = mapping.pack(initial);
     let dim = u0.len();
 
-    let neg_ll = |u: &[f64]| -> Result<f64> {
-        let (p, bl, bo) = mapping.unpack_all(u);
-        let ll_vec = eval_individual_log_likelihoods(
+    let mut scratch = MleEvalScratch::new(
+        n,
+        j_plans,
+        mapping.n_cov,
+        dim,
+        lat_nodes.len(),
+        shock_nodes.len(),
+    );
+
+    let eval_neg_ll = |u: &[f64], sc: &mut MleEvalScratch| -> Result<f64> {
+        mapping.unpack_into(u, &mut sc.params, &mut sc.beta_lambda, &mut sc.beta_omega);
+        eval_individual_log_likelihoods_into(
             data,
+            &compiled_plans,
             &demeaned_cov,
-            &p,
-            &bl,
-            &bo,
             config,
             &lat_nodes,
             &lat_weights,
             &shock_nodes,
             &shock_weights,
+            sc,
         )?;
-        Ok(-neumaier_sum(&ll_vec))
-    };
-
-    let obj_and_grad = |u: &[f64]| -> Result<(f64, Vec<f64>)> {
-        let f = neg_ll(u)?;
-        let g = central_diff_gradient(neg_ll, u)?;
-        Ok((f, g))
+        Ok(-neumaier_sum(&sc.ll_vec))
     };
 
     let bfgs_cfg = BfgsConfig {
@@ -1544,56 +1617,82 @@ pub fn estimate_moral_hazard_mle(
         ..BfgsConfig::default()
     };
 
-    let opt = bfgs_minimize(obj_and_grad, &u0, &bfgs_cfg)?;
+    let opt = bfgs_minimize_into(
+        |u, g_out| {
+            let f = eval_neg_ll(u, &mut scratch)?;
+            let mut work_buf = std::mem::take(&mut scratch.grad_work);
+            let res = central_diff_gradient_into(
+                |x_try| eval_neg_ll(x_try, &mut scratch),
+                u,
+                &mut work_buf,
+                g_out,
+            );
+            scratch.grad_work = work_buf;
+            res?;
+            Ok(f)
+        },
+        &u0,
+        &bfgs_cfg,
+    )?;
     let u_hat = opt.x;
     let (params_hat, beta_lambda, beta_omega) = mapping.unpack_all(&u_hat);
     let log_likelihood = -opt.f_val;
     let aic = 2.0 * (dim as f64) - 2.0 * log_likelihood;
     let bic = (dim as f64) * (n as f64).ln() - 2.0 * log_likelihood;
 
-    // Negative Hessian of log-likelihood = Hessian of negative log-likelihood.
-    let neg_hess = central_diff_hessian(neg_ll, &u_hat)?;
+    // Negative Hessian of log-likelihood = Hessian of negative log-likelihood (reuses `scratch`).
+    let neg_hess = central_diff_hessian_mut(|u| eval_neg_ll(u, &mut scratch), &u_hat)?;
     let vcov_hess_u = invert_hessian_with_ridge(&neg_hess)?;
 
     // Flat contiguous per-enrollee score buffer (dim x n) for BHHH outer product J = sum_i g_i g_i^T.
     let cbrt_eps = f64::EPSILON.cbrt();
     let mut scores_flat = vec![0.0_f64; dim * n];
     let mut work = u_hat.clone();
+    let mut lp_buf = vec![0.0_f64; n];
     for k in 0..dim {
         let h = cbrt_eps * u_hat[k].abs().max(1.0);
         let inv_2h = 0.5 / h;
         work[k] = u_hat[k] + h;
-        let (pp, blp, bop) = mapping.unpack_all(&work);
-        let lp = eval_individual_log_likelihoods(
+        mapping.unpack_into(
+            &work,
+            &mut scratch.params,
+            &mut scratch.beta_lambda,
+            &mut scratch.beta_omega,
+        );
+        eval_individual_log_likelihoods_into(
             data,
+            &compiled_plans,
             &demeaned_cov,
-            &pp,
-            &blp,
-            &bop,
             config,
             &lat_nodes,
             &lat_weights,
             &shock_nodes,
             &shock_weights,
+            &mut scratch,
         )?;
+        lp_buf.copy_from_slice(&scratch.ll_vec);
         work[k] = u_hat[k] - h;
-        let (pm, blm, bom) = mapping.unpack_all(&work);
-        let lm = eval_individual_log_likelihoods(
+        mapping.unpack_into(
+            &work,
+            &mut scratch.params,
+            &mut scratch.beta_lambda,
+            &mut scratch.beta_omega,
+        );
+        eval_individual_log_likelihoods_into(
             data,
+            &compiled_plans,
             &demeaned_cov,
-            &pm,
-            &blm,
-            &bom,
             config,
             &lat_nodes,
             &lat_weights,
             &shock_nodes,
             &shock_weights,
+            &mut scratch,
         )?;
         work[k] = u_hat[k];
         let row = &mut scores_flat[k * n..(k + 1) * n];
         for i in 0..n {
-            row[i] = (lp[i] - lm[i]) * inv_2h;
+            row[i] = (lp_buf[i] - scratch.ll_vec[i]) * inv_2h;
         }
     }
 
@@ -1683,12 +1782,43 @@ fn invert_hessian_with_ridge(hess: &Matrix) -> Result<Matrix> {
     ))
 }
 
-type RegimeEvaluation = (Vec<f64>, Vec<f64>, f64, f64, f64);
+/// Precomputed premium-invariant bivariate Gauss-Hermite grid for a counterfactual regime.
+///
+/// Under quasilinear quadratic utilization + CARA utility, optimal ex-post utilization $m^*$,
+/// expected insurer claims $\mathbb{E}[m^* - c_j(m^*)]$, and zero-premium certainty equivalent
+/// $CE_j^{(0)}$ are exact invariants of annual premium $p_j$, with $CE_j(p_j) = CE_j^{(0)} - p_j$.
+/// Caching this grid once reduces the 250-iteration competitive equilibrium loop to pure
+/// zero-allocation logit softmax evaluations.
+struct RegimeGridCache {
+    n_grid: usize,
+    j_plans: usize,
+    w_ab: Vec<f64>,
+    ce_zero_prem: Vec<f64>,
+    exp_spend: Vec<f64>,
+    exp_ins: Vec<f64>,
+}
 
-/// Evaluate shares, average insurer costs, total spending, CE, and social welfare for a given
-/// contract menu and structural parameters on the exact bivariate Gauss-Hermite grid.
+/// Reusable scratch buffers for zero-allocation regime fixed-point iterations.
+struct RegimeEvalScratch {
+    shares: Vec<f64>,
+    total_ins_cost: Vec<f64>,
+    avg_costs: Vec<f64>,
+    scaled_buf: Vec<f64>,
+}
+
+impl RegimeEvalScratch {
+    fn new(j_plans: usize) -> Self {
+        Self {
+            shares: vec![0.0_f64; j_plans],
+            total_ins_cost: vec![0.0_f64; j_plans],
+            avg_costs: vec![0.0_f64; j_plans],
+            scaled_buf: vec![0.0_f64; j_plans],
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn evaluate_regime_at_plans(
+fn build_regime_grid_cache(
     plans: &[PiecewisePlan],
     params: &MoralHazardParams,
     zero_omega: bool,
@@ -1696,23 +1826,28 @@ fn evaluate_regime_at_plans(
     lat_weights: &[f64],
     shock_nodes: &[f64],
     shock_weights: &[f64],
-) -> Result<RegimeEvaluation> {
+) -> Result<RegimeGridCache> {
     let m = lat_nodes.len();
+    let n_grid = m * m;
     let j_plans = plans.len();
-    let compiled_plans: Vec<CompiledPlan> = plans.iter().map(CompiledPlan::from_plan).collect();
+    let compiled_zero: Vec<CompiledPlan> = plans
+        .iter()
+        .map(|p| {
+            let mut cp = CompiledPlan::from_plan(p);
+            cp.premium = 0.0;
+            cp
+        })
+        .collect();
+
     let chol_22 = (1.0 - params.rho_lambda_omega * params.rho_lambda_omega)
         .max(0.0)
         .sqrt();
     let pos_mass = 1.0 - params.zero_spend_prob;
 
-    let mut shares = vec![0.0_f64; j_plans];
-    let mut total_ins_cost = vec![0.0_f64; j_plans];
-    let mut mean_spending = 0.0_f64;
-    let mut mean_ce = 0.0_f64;
-    let mut ce_buf = vec![0.0_f64; j_plans];
-    let mut scaled_buf = vec![0.0_f64; j_plans];
-    let mut exp_spend_j = vec![0.0_f64; j_plans];
-    let mut exp_ins_j = vec![0.0_f64; j_plans];
+    let mut w_ab = Vec::with_capacity(n_grid);
+    let mut ce_zero_prem = vec![0.0_f64; n_grid * j_plans];
+    let mut exp_spend = vec![0.0_f64; n_grid * j_plans];
+    let mut exp_ins = vec![0.0_f64; n_grid * j_plans];
     let mut ce_ws = CeWorkspace::new(shock_nodes.len());
 
     for a in 0..m {
@@ -1721,7 +1856,8 @@ fn evaluate_regime_at_plans(
         for b in 0..m {
             let zb = lat_nodes[b];
             let wb = lat_weights[b];
-            let w_ab = wa * wb;
+            let g = a * m + b;
+            w_ab.push(wa * wb);
 
             let mu_l = (params.mu_lambda + params.sigma_lambda * za).exp();
             let om = if zero_omega {
@@ -1734,8 +1870,8 @@ fn evaluate_regime_at_plans(
             let log_mu_shift = mu_l.ln() - 0.5 * params.sigma_shock * params.sigma_shock;
 
             for j in 0..j_plans {
-                let cp = &compiled_plans[j];
-                let ce = plan_ce_compiled_ws(
+                let cp = &compiled_zero[j];
+                let ce0 = plan_ce_compiled_ws(
                     cp,
                     mu_l,
                     params.sigma_shock,
@@ -1746,8 +1882,7 @@ fn evaluate_regime_at_plans(
                     shock_weights,
                     &mut ce_ws,
                 )?;
-                ce_buf[j] = ce;
-                scaled_buf[j] = (ce + params.plan_fixed_effects[j]) / params.choice_scale;
+                ce_zero_prem[g * j_plans + j] = ce0;
 
                 let mut e_m = 0.0_f64;
                 let mut e_ins = 0.0_f64;
@@ -1762,35 +1897,66 @@ fn evaluate_regime_at_plans(
                     e_m += pos_mass * wn * m_opt;
                     e_ins += pos_mass * wn * (m_opt - oop_opt);
                 }
-                exp_spend_j[j] = e_m;
-                exp_ins_j[j] = e_ins;
-            }
-
-            let lse = log_sum_exp(&scaled_buf)?;
-            for j in 0..j_plans {
-                let p_j = (scaled_buf[j] - lse).exp();
-                let w_p = w_ab * p_j;
-                shares[j] += w_p;
-                total_ins_cost[j] += w_p * exp_ins_j[j];
-                mean_spending += w_p * exp_spend_j[j];
-                mean_ce += w_p * ce_buf[j];
+                exp_spend[g * j_plans + j] = e_m;
+                exp_ins[g * j_plans + j] = e_ins;
             }
         }
     }
 
-    let mut avg_costs = vec![0.0_f64; j_plans];
+    Ok(RegimeGridCache {
+        n_grid,
+        j_plans,
+        w_ab,
+        ce_zero_prem,
+        exp_spend,
+        exp_ins,
+    })
+}
+
+/// Evaluate shares, average insurer costs, total spending, CE, and social welfare at `premiums`
+/// from a precomputed [`RegimeGridCache`] into `ws` (zero heap allocations).
+fn evaluate_regime_cached_ws(
+    cache: &RegimeGridCache,
+    premiums: &[f64],
+    params: &MoralHazardParams,
+    ws: &mut RegimeEvalScratch,
+) -> Result<(f64, f64, f64)> {
+    let j_plans = cache.j_plans;
+    let inv_scale = 1.0 / params.choice_scale;
+    ws.shares.fill(0.0);
+    ws.total_ins_cost.fill(0.0);
+    let mut mean_spending = 0.0_f64;
+    let mut mean_ce = 0.0_f64;
+
+    for g in 0..cache.n_grid {
+        let w = cache.w_ab[g];
+        let base = g * j_plans;
+        for j in 0..j_plans {
+            let ce = cache.ce_zero_prem[base + j] - premiums[j];
+            ws.scaled_buf[j] = (ce + params.plan_fixed_effects[j]) * inv_scale;
+        }
+        let lse = log_sum_exp(&ws.scaled_buf)?;
+        for j in 0..j_plans {
+            let p_j = (ws.scaled_buf[j] - lse).exp();
+            let w_p = w * p_j;
+            ws.shares[j] += w_p;
+            ws.total_ins_cost[j] += w_p * cache.exp_ins[base + j];
+            mean_spending += w_p * cache.exp_spend[base + j];
+            mean_ce += w_p * (cache.ce_zero_prem[base + j] - premiums[j]);
+        }
+    }
+
     let mut insurer_profit = 0.0_f64;
     for j in 0..j_plans {
-        avg_costs[j] = if shares[j] > 1e-12 {
-            total_ins_cost[j] / shares[j]
+        ws.avg_costs[j] = if ws.shares[j] > 1e-12 {
+            ws.total_ins_cost[j] / ws.shares[j]
         } else {
             0.0
         };
-        insurer_profit += shares[j] * (plans[j].premium - avg_costs[j]);
+        insurer_profit += ws.shares[j] * (premiums[j] - ws.avg_costs[j]);
     }
     let social_welfare = mean_ce + insurer_profit;
-
-    Ok((shares, avg_costs, mean_spending, mean_ce, social_welfare))
+    Ok((mean_spending, mean_ce, social_welfare))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1804,14 +1970,7 @@ fn summarize_regime(
     shock_nodes: &[f64],
     shock_weights: &[f64],
 ) -> Result<CounterfactualRegimeSummary> {
-    // Baseline metrics at given premiums.
-    let (
-        plan_shares,
-        plan_avg_costs,
-        mean_total_spending,
-        mean_certainty_equivalent,
-        social_welfare,
-    ) = evaluate_regime_at_plans(
+    let cache = build_regime_grid_cache(
         plans,
         params,
         zero_omega,
@@ -1820,41 +1979,39 @@ fn summarize_regime(
         shock_nodes,
         shock_weights,
     )?;
+    let mut ws = RegimeEvalScratch::new(plans.len());
+    let mut eq_premiums: Vec<f64> = plans.iter().map(|p| p.premium).collect();
 
-    // Competitive equilibrium premiums P_j = AC_j(P) via damped fixed-point iteration.
-    let mut eq_plans = plans.to_vec();
+    // Baseline metrics at given premiums.
+    let (mean_total_spending, mean_certainty_equivalent, social_welfare) =
+        evaluate_regime_cached_ws(&cache, &eq_premiums, params, &mut ws)?;
+    let plan_shares = ws.shares.clone();
+    let plan_avg_costs = ws.avg_costs.clone();
+
+    // Competitive equilibrium premiums P_j = AC_j(P) via damped fixed-point iteration (zero allocs).
     for _iter in 0..250 {
-        let (sh, ac, _, _, _) = evaluate_regime_at_plans(
-            &eq_plans,
-            params,
-            zero_omega,
-            lat_nodes,
-            lat_weights,
-            shock_nodes,
-            shock_weights,
-        )?;
+        let _ = evaluate_regime_cached_ws(&cache, &eq_premiums, params, &mut ws)?;
         let mut max_diff = 0.0_f64;
-        for j in 0..eq_plans.len() {
-            if sh[j] > 1e-6 {
-                let target = ac[j];
-                let diff = (target - eq_plans[j].premium).abs();
+        for j in 0..eq_premiums.len() {
+            if ws.shares[j] > 1e-6 {
+                let target = ws.avg_costs[j];
+                let diff = (target - eq_premiums[j]).abs();
                 if diff > max_diff {
                     max_diff = diff;
                 }
-                eq_plans[j].premium = 0.5 * eq_plans[j].premium + 0.5 * target;
+                eq_premiums[j] = 0.5 * eq_premiums[j] + 0.5 * target;
             }
         }
         if max_diff <= 1e-11 {
             break;
         }
     }
-    let equilibrium_premiums = eq_plans.iter().map(|p| p.premium).collect();
 
     Ok(CounterfactualRegimeSummary {
         label: String::from(label),
         plan_shares,
         plan_avg_costs,
-        equilibrium_premiums,
+        equilibrium_premiums: eq_premiums,
         mean_total_spending,
         mean_certainty_equivalent,
         social_welfare,
