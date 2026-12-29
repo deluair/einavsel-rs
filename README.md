@@ -274,6 +274,82 @@ fn run_analysis(
 
 ---
 
+## Foreign-Language Wrappers (Python, R & Stata)
+
+Call the compiled zero-dependency Rust binary (`einavsel`, crate `einavsel-cli`) directly from Python, R, or Stata with no extra Rust crates, no PyO3/extendr/C-FFI build toolchains, and no third-party JSON packages.
+
+Build the binary once (`cargo build --release`). Each wrapper auto-discovers `einavsel` from an explicit `bin_path`/`bin(...)` argument, `EINAVSEL_BIN`, `CARGO_TARGET_DIR`, repo-local `target/{release,debug}/`, or `PATH`.
+
+### Python (`wrappers/python/einavsel_py.py`)
+
+Marshals NumPy arrays, pandas/polars DataFrames, column dicts, or CSV paths to temporary RFC-4180 CSVs and returns an `EinavselResult` with `numpy.ndarray` vector/column fields (`demand_params`, `ac_params`, `poly_coeffs`, `plan_arrays`).
+
+```python
+import sys
+sys.path.insert(0, "wrappers/python")
+import einavsel_py as es
+
+# EFC (2010) 2SLS + bootstrap SEs directly from NumPy arrays or a CSV/DataFrame
+efc = es.estimate_efc(enrolled, price, cost, instrument=z, bootstrap_reps=200, seed=2026)
+print(efc.p_eq, efc.welfare_loss, efc.optimal_subsidy, efc.demand_params)  # np.ndarray
+
+# Medicare Part D kink bunching (individual spending or pre-binned)
+bunch = es.estimate_bunching(spending, kink=2500.0, bin_width=50.0, bootstrap_reps=500)
+print(bunch.excess_mass_b, bunch.elasticity_exact, bunch.poly_coeffs)    # np.ndarray
+
+# CMS/HHS-HCC ACA Risk Adjustment + Section 1342 Risk Corridors
+aca = es.simulate_aca(plans_df)
+print(aca.state_avg_premium, aca.plan_arrays["ra_transfer_pmpm"])        # np.ndarray
+```
+
+Run the bundled doctests or self-contained example:
+
+```bash
+python3 -m doctest -v wrappers/python/einavsel_py.py
+python3 wrappers/python/einavsel_py.py
+```
+
+### R (`wrappers/r/einavsel.R`)
+
+Uses `data.table::fwrite(..., na = "")` for high-speed CSV marshaling and a built-in pure-base-R RFC-8259 JSON parser (zero external JSON packages), returning a tidy S3 `einavsel_result` list with `data.frame` tables (`efc$summary`, `bunch$summary`, `aca$plan_transfers`, `mh$regimes`).
+
+```r
+source("wrappers/r/einavsel.R")
+
+efc <- einavsel_efc(df, bootstrap_reps = 200L, seed = 2026L)
+efc$summary            # tidy data.frame of estimates, delta SEs & bootstrap SEs
+
+bunch <- einavsel_bunching(df$spending, kink = 2500, bin_width = 50, bootstrap_reps = 500L)
+bunch$summary          # excess_mass_b, delta_z, static & dynamic elasticities
+
+aca <- einavsel_aca(plans_df)
+aca$plan_transfers     # tidy per-plan data.frame (RA, HCRP, Risk Corridors, margins)
+```
+
+Run the standalone R example with `Rscript wrappers/r/einavsel.R`.
+
+### Stata (`wrappers/stata/einavsel.ado`)
+
+Exports the active sample (`if`/`in`) to a temporary full-precision CSV via `export delimited`, runs `einavsel` via `shell`, parses JSON in built-in Mata (zero SSC packages), displays a standard Stata estimation table (`ereturn display`), and stores all scalars/matrices in both `e()` and `r()`.
+
+```stata
+adopath ++ wrappers/stata
+
+* 1. EFC (2010) 2SLS with optional controls and clustered SEs
+einavsel enrolled price cost if !missing(price), iv(instrument) controls(x1 x2) cluster(firm_id) reps(200) seed(2026)
+di e(p_eq) _skip(4) e(welfare_loss) _skip(4) r(optimal_subsidy) _skip(4) _b[welfare_loss]
+
+* 2. Saez / Chetty / Kleven / EFS (2015) kink bunching
+einavsel spending, mode(bunching) kink(2500) binwidth(50) reps(500) seed(2026)
+di e(excess_mass_b) _skip(4) e(elasticity_exact) _skip(4) r(se_b)
+
+* 3. CMS/HHS-HCC ACA Risk Adjustment & Risk Corridors (plan table in memory)
+einavsel, mode(aca)
+matrix list e(plan_transfers)
+```
+
+---
+
 ## Numerical Parity & Verification
 
 Target tolerance: **`1e-9`** on EFC welfare loss, equilibrium price, optimal subsidy, excess bunching mass $\hat{b}$, and exact-stream bootstrap SEs.
@@ -358,6 +434,10 @@ einavsel-rs/
 │   ├── MATH_SPEC.md            # Complete mathematical derivations & edge cases
 │   ├── AUDIT_REPORT.md         # Stage 7 adversarial numerical & fairness audit
 │   └── DATA_PROVENANCE.md      # $REAL_DATA_DIR & synthetic DGP documentation
+├── wrappers/
+│   ├── python/einavsel_py.py   # Zero-extra-crate Python + NumPy wrapper & doctests
+│   ├── r/einavsel.R            # R wrapper (`data.table::fwrite` + base-R JSON parser)
+│   └── stata/einavsel.ado      # Stata `.ado` + Mata JSON parser posting `e()` & `r()`
 ├── benchmarks/                 # Python, R 4.6.2, StataNow 19.5 SE harnesses & results.json
 └── scripts/verify.sh           # Local 4-gate CI verification script
 ```
