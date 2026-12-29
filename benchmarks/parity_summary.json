@@ -1,0 +1,136 @@
+{
+  "parity_status": "PASS",
+  "tolerance": 1e-09,
+  "checks_total": 287,
+  "checks_passed": 287,
+  "checks_failed": 0,
+  "max_abs_diff": 1.2665987014770508e-07,
+  "max_rel_diff": 5.820766091346741e-11,
+  "speedup": {
+    "parity_e2e": {
+      "rust_ms": 12.508745999999999,
+      "python_ms": 82.96455701929517,
+      "speedup_x": 6.632523917209221
+    },
+    "scale_e2e_median": {
+      "n_rows": 100000,
+      "threads": 16,
+      "rust_ms": 153.53343,
+      "python_ms": 512.1108799939975,
+      "speedup_x": 3.3355008091332126
+    },
+    "scale_compute_median": {
+      "rust_ms": 121.554075,
+      "python_ms": 498.598428996047,
+      "speedup_x": 4.101865190418725
+    },
+    "rust_parity_peak_rss_mb": 67.7578125,
+    "rust_scale_peak_rss_mb": 103.359375,
+    "python_peak_rss_mb": 360.4921875,
+    "memory_ratio_py_over_rust": 3.487755102040816
+  },
+  "real_aca_puf": {
+    "rust_elapsed_ms": 22.397108,
+    "python_elapsed_ms": 26.35862401803024,
+    "n_rows": 20000,
+    "ra_zero_sum_residual_rust": -1.1896190699189901e-09
+  },
+  "headline_parity": {
+    "parity.efc_2sls.welfare_loss": {
+      "metric": "parity.efc_2sls.welfare_loss",
+      "rust": 7.5693233723976405,
+      "python": 7.5693233723977045,
+      "abs_diff": 6.394884621840902e-14,
+      "rel_diff": 8.44842307194919e-15,
+      "passed": true
+    },
+    "parity.efc_2sls.p_eq": {
+      "metric": "parity.efc_2sls.p_eq",
+      "rust": 661.8692604198048,
+      "python": 661.8692604198037,
+      "abs_diff": 1.1368683772161603e-12,
+      "rel_diff": 1.7176630570440438e-15,
+      "passed": true
+    },
+    "parity.efc_2sls.optimal_subsidy": {
+      "metric": "parity.efc_2sls.optimal_subsidy",
+      "rust": 129.94623480232093,
+      "python": 129.94623480232144,
+      "abs_diff": 5.115907697472721e-13,
+      "rel_diff": 3.936941847722799e-15,
+      "passed": true
+    },
+    "parity.efc_2sls_boot_exact_stream.welfare_loss_boot_se": {
+      "metric": "parity.efc_2sls_boot_exact_stream.welfare_loss_boot_se",
+      "rust": 1.1022590098970275,
+      "python": 1.1022590098970262,
+      "abs_diff": 1.3322676295501878e-15,
+      "rel_diff": 1.2086702105294193e-15,
+      "passed": true
+    },
+    "parity.bunching.excess_mass_b": {
+      "metric": "parity.bunching.excess_mass_b",
+      "rust": 6.418550817596241,
+      "python": 6.418550817596248,
+      "abs_diff": 7.105427357601002e-15,
+      "rel_diff": 1.107014271527103e-15,
+      "passed": true
+    },
+    "parity.bunching.elasticity_exact": {
+      "metric": "parity.bunching.elasticity_exact",
+      "rust": 0.08712075702534096,
+      "python": 0.0871207570253411,
+      "abs_diff": 1.3877787807814457e-16,
+      "rel_diff": 1.3877787807814457e-16,
+      "passed": true
+    },
+    "parity.bunching_boot_exact_stream.se_b": {
+      "metric": "parity.bunching_boot_exact_stream.se_b",
+      "rust": 1.2940537546388602,
+      "python": 1.2940537546388635,
+      "abs_diff": 3.3306690738754696e-15,
+      "rel_diff": 2.57382590324076e-15,
+      "passed": true
+    },
+    "scale.efc_2sls.welfare_loss": {
+      "metric": "scale.efc_2sls.welfare_loss",
+      "rust": 6.860771296957225,
+      "python": 6.860771296959328,
+      "abs_diff": 2.1032064978498966e-12,
+      "rel_diff": 3.0655540125379647e-13,
+      "passed": true
+    },
+    "scale.bunching.excess_mass_b": {
+      "metric": "scale.bunching.excess_mass_b",
+      "rust": 6.914169244669789,
+      "python": 6.9141692446698055,
+      "abs_diff": 1.687538997430238e-14,
+      "rel_diff": 2.440696687792502e-15,
+      "passed": true
+    }
+  },
+  "mc_bootstrap_comparison": {
+    "note": "Independent RNG streams (Rust Xoshiro256** seed=2026 vs NumPy PCG64 seed=42); expected MC diff ~ SE/sqrt(2B).",
+    "parity_bunching_se_b": {
+      "rust": 1.2940537546388602,
+      "python_pcg64": 1.187654670069639,
+      "rel_diff": 0.08958756046737247
+    },
+    "parity_efc_welfare_loss_boot_se": {
+      "rust": 1.1022590098970275,
+      "python_pcg64": 1.1749474599240313,
+      "rel_diff": 0.061865276964557694
+    },
+    "scale_bunching_se_b": {
+      "rust": 1.2227819801248268,
+      "python_pcg64": 1.1842132788666762,
+      "rel_diff": 0.032569049804155106
+    },
+    "scale_efc_welfare_loss_boot_se": {
+      "rust": 0.24087971813281442,
+      "python_pcg64": 0.2167349127420713,
+      "rel_diff": 0.11140247358060407
+    }
+  },
+  "failures": []
+}

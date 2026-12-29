@@ -1,0 +1,10 @@
+[package]
+name = "einavsel-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core zero-dependency Rust library for health insurance selection, moral hazard, bunching, and ACA risk-adjustment simulation"
+
+[dependencies]

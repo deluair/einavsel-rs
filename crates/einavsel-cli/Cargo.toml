@@ -1,0 +1,15 @@
+[package]
+name = "einavsel-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-dependency CLI for einavsel-core health insurance selection, moral hazard, bunching, and ACA simulation"
+
+[[bin]]
+name = "einavsel"
+path = "src/main.rs"
+
+[dependencies]
+einavsel-core = { path = "../einavsel-core" }
